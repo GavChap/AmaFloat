@@ -61,6 +61,9 @@ enum Cmd {
         /// Write the report as JSON.
         #[arg(long)]
         json: Option<PathBuf>,
+        /// Decode every finding on the GPU: check it, time it, measure VRAM (build with `--features cuda`).
+        #[arg(long)]
+        gpu: bool,
     },
     /// .safetensors -> .amaf (a directory maps to a directory).
     Compress {
@@ -124,7 +127,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Analyze { path, per_tensor } => analyze(&path, per_tensor),
-        Cmd::Scan { paths, json } => scan::run(&paths, json.as_deref()),
+        Cmd::Scan { paths, json, gpu } => scan::run(&paths, json.as_deref(), gpu),
         Cmd::Compress { input, output, block_size, force } => {
             ensure!(block_size > 0, "--block-size must be > 0");
             let jobs = pairs(&input, &output, "safetensors", "amaf", force)?;
