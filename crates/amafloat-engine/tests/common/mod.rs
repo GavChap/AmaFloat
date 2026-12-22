@@ -118,3 +118,157 @@ pub fn qwen3_like(seed: u64, model_type: &str, extra: &serde_json::Value, zero_k
     cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     model_dir(cfg, &st)
 }
+
+/// Qwen4: a DeltaNet and a QSA layer with MoE.
+/// `zero_kv`: zero K channels 100..104 (past the rotary dims) and V channels 7, 9 (KVZ: K rows
+/// raw in the overflow pool, escapes in V).
+pub fn qwen4_like(zero_kv: bool) -> tempfile::TempDir {
+    let (h, ns, lr, nh, nkv, hd) = (256, 2, 256, 2, 1, 256);
+    let (nk, nv, dk, dv, ne, im, ni, di) = (2, 2, 128, 128, 8, 256, 2, 128);
+    let nsh = ns * h;
+    let mut r = Rng(2);
+    let mut st = St::default();
+    let p = "model.language_model";
+    let hc = |st: &mut St, r: &mut Rng, pre: &str, inject: bool| {
+        st.f32(r, &format!("{pre}.hc_norm.weight"), &[nsh], 0.1, 0.0);
+        st.bf(r, &format!("{pre}.input_mix_weight_down.weight"), &[lr, nsh], 1.0, 0.0);
+        st.bf(r, &format!("{pre}.input_mix_weight_up.weight"), &[nsh, lr], 1.0, 0.0);
+        if inject {
+            st.bf(r, &format!("{pre}.block_inject_weight.weight"), &[ns, nsh], 1.0, 0.0);
+        }
+    };
+    for (i, attn) in [false, true].into_iter().enumerate() {
+        let l = format!("{p}.layers.{i}");
+        hc(&mut st, &mut r, &format!("{l}.attn_hyper_connection"), true);
+        hc(&mut st, &mut r, &format!("{l}.mlp_hyper_connection"), true);
+        if attn {
+            let x = format!("{l}.self_attn");
+            st.bf(&mut r, &format!("{x}.q_proj.weight"), &[nh * 2 * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+            if zero_kv {
+                let n = st.0.len();
+                for (t, chans) in [(n - 3, [100, 101, 102, 103].as_slice()), (n - 2, [7, 9].as_slice())] {
+                    for &c in chans {
+                        st.0[t].3[c * h * 2..(c + 1) * h * 2].fill(0);
+                    }
+                }
+            }
+            st.f32(&mut r, &format!("{x}.q_norm.weight"), &[hd], 0.1, 0.0);
+            st.f32(&mut r, &format!("{x}.k_norm.weight"), &[hd], 0.1, 0.0);
+            st.bf(&mut r, &format!("{x}.indexer.index_qk_proj.weight"), &[ni * di + di, h], 1.0, 0.0);
+            st.f32(&mut r, &format!("{x}.indexer.q_layernorm.weight"), &[di], 0.1, 0.0);
+            st.f32(&mut r, &format!("{x}.indexer.k_layernorm.weight"), &[di], 0.1, 0.0);
+        } else {
+            let x = format!("{l}.linear_attn");
+            let cd = 2 * nk * dk + nv * dv;
+            st.bf(&mut r, &format!("{x}.in_proj_qkv.weight"), &[cd, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.in_proj_z.weight"), &[nv * dv, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.in_proj_b.weight"), &[nv, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.in_proj_a.weight"), &[nv, h], 1.0, 0.0);
+            st.bf(&mut r, &format!("{x}.out_proj.weight"), &[h, nv * dv], 1.0, 0.0);
+            st.f32(&mut r, &format!("{x}.conv1d.weight"), &[cd, 1, 4], 0.5, 0.0);
+            st.f32(&mut r, &format!("{x}.A_log"), &[nv], 0.5, 0.0);
+            st.f32(&mut r, &format!("{x}.dt_bias"), &[nv], 0.5, 0.0);
+            st.f32(&mut r, &format!("{x}.norm.weight"), &[dv], 0.1, 1.0);
+            let q = format!("{l}.ple");
+            let sizes = [101i64, 103];
+            st.bf(&mut r, &format!("{q}.ple_embedding.ngram_embedding.weight"), &[204, 128], 1.0, 0.0);
+            st.i64(&format!("{q}.ple_embedding.layer_multipliers"), &[1000003, 999983, 998111]);
+            st.i64(&format!("{q}.ple_embedding.ngram_heads_vocab_sizes"), &sizes);
+            st.i64(&format!("{q}.ple_embedding.ngram_heads_offsets"), &[0, sizes[0]]);
+            st.bf(&mut r, &format!("{q}.key_proj.weight"), &[nsh, 256], 1.0, 0.0);
+            st.bf(&mut r, &format!("{q}.value_proj.weight"), &[h, 256], 1.0, 0.0);
+            for n in ["norm_key", "norm_query", "norm_conv"] {
+                st.f32(&mut r, &format!("{q}.{n}.weight"), &[nsh], 0.1, 0.0);
+            }
+            st.f32(&mut r, &format!("{q}.conv1d.weight"), &[nsh, 1, 4], 0.5, 0.0);
+        }
+        let m = format!("{l}.mlp");
+        st.bf(&mut r, &format!("{m}.gate.weight"), &[ne, h], 4.0, 0.0);
+        st.bf(&mut r, &format!("{m}.experts.gate_up_proj"), &[ne, 2 * im, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{m}.experts.down_proj"), &[ne, h, im], 1.0, 0.0);
+        st.bf(&mut r, &format!("{m}.shared_expert.gate_proj.weight"), &[im, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{m}.shared_expert.up_proj.weight"), &[im, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{m}.shared_expert.down_proj.weight"), &[h, im], 1.0, 0.0);
+        st.bf(&mut r, &format!("{m}.shared_expert_gate.weight"), &[1, h], 1.0, 0.0);
+    }
+    st.bf(&mut r, &format!("{p}.embed_tokens.weight"), &[VOCAB, h], 1.0 * (h as f32).sqrt(), 0.0);
+    st.bf(&mut r, "lm_head.weight", &[VOCAB, h], 4.0, 0.0);
+    hc(&mut st, &mut r, &format!("{p}.hyper_connection_mixer"), false);
+    let cfg = json!({
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": h, "num_hidden_layers": 2, "num_attention_heads": nh,
+            "num_key_value_heads": nkv, "head_dim": hd, "rms_norm_eps": 1e-6, "vocab_size": VOCAB,
+            "layer_types": ["linear_attention", "indexed_attention"], "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": dk, "linear_num_key_heads": nk, "linear_num_value_heads": nv,
+            "linear_value_head_dim": dv, "rope_parameters": {"rope_theta": 1e6, "partial_rotary_factor": 0.25},
+            "eos_token_id": 256, "num_experts": ne, "num_experts_per_tok": 2, "moe_intermediate_size": im,
+            "shared_expert_intermediate_size": im, "norm_topk_prob": true, "hc_count": ns, "hc_lowrank": lr,
+            "ple_layer_ids": [1], "ple_conv_kernel_size": 4, "ngram_size": 3, "heads_per_ngram": 1,
+            "indexer_n_heads": ni, "indexer_kv_heads": 1, "indexer_head_dim": di, "indexer_budget": 8,
+            "indexer_compress_ratio": 4, "output_gate_type": "sigmoid", "hidden_act": "silu",
+            "tie_word_embeddings": false,
+        },
+    });
+    model_dir(cfg, &st)
+}
+
+/// Muse Glimmer: sandwich norms, gated attention, 3 sliding layers and a full one.
+pub fn muse_like() -> tempfile::TempDir {
+    let (h, f, nh, nkv, hd) = (256, 768, 4, 2, 64);
+    let mut r = Rng(6);
+    let mut st = St::default();
+    let m = "model.language_model";
+    st.bf(&mut r, &format!("{m}.embed_tokens.weight"), &[VOCAB, h], 1.0, 0.0);
+    st.bf(&mut r, &format!("{m}.norm.weight"), &[h], 0.1, 1.0);
+    st.bf(&mut r, "lm_head.weight", &[VOCAB, h], 4.0, 0.0);
+    let types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
+    for l in 0..types.len() {
+        let p = format!("{m}.layers.{l}");
+        for n in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"] {
+            st.bf(&mut r, &format!("{p}.{n}.weight"), &[h], 0.3, 0.0);
+        }
+        let a = format!("{p}.self_attn");
+        st.bf(&mut r, &format!("{a}.q_proj.weight"), &[nh * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.gate_proj.weight"), &[nh * hd, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{a}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.gate_proj.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.up_proj.weight"), &[f, h], 1.0, 0.0);
+        st.bf(&mut r, &format!("{p}.mlp.down_proj.weight"), &[h, f], 1.0, 0.0);
+    }
+    let cfg = json!({
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": types.len(),
+            "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8, "qk_scale_factor": 3.87, "output_multiplier": 0.196, "final_logit_softcapping": 20.0,
+            "vocab_size": VOCAB, "tie_word_embeddings": false, "sliding_window": 8, "layer_types": types,
+            "layer_rope_theta": [5e5, 5e5, 5e5, 0], "rope_parameters": {"rope_type": "default", "rope_theta": 5e5},
+        },
+    });
+    model_dir(cfg, &st)
+}
+
+/// The fixture drafter cut to the target layers `ids` (hidden 256, vocab 512).
+pub fn drafter(ids: &[usize]) -> tempfile::TempDir {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dflash2_sliding/draft");
+    let mut cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(src.join("config.json")).unwrap()).unwrap();
+    cfg["dflash_config"]["target_layer_ids"] = json!(ids);
+    let w = amafloat_engine::loader::load_raw(&[src.join("model.safetensors")], "").unwrap();
+    let mut st = St::default();
+    for (name, t) in w {
+        let (mut shape, mut v) = (t.shape.clone(), t.bf16().unwrap());
+        if name == "fc.weight" {
+            v = v.chunks(shape[1]).flat_map(|r| r[..ids.len() * 256].to_vec()).collect();
+            shape[1] = ids.len() * 256;
+        }
+        st.0.push((name, "BF16", shape, v.iter().flat_map(|x| x.to_le_bytes()).collect()));
+    }
+    model_dir(cfg, &st)
+}

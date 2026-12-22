@@ -21,7 +21,10 @@ use crate::Arch;
 use crate::llama::{Family, LayerKind};
 use crate::loader::RawTensor;
 use crate::snapshot::{Snapshot, StateBuf};
+use crate::vkdflash::{DflashConfig, VkDflash};
+use crate::vkprefill::row_stride;
 use crate::vkprefill::{Act, BodyOp, Prefill};
+use crate::vkspec::{SPEC_T, VkSpec};
 
 /// Op table entry (layout of `Op` in ops.comp).
 #[repr(C)]
@@ -285,6 +288,10 @@ pub struct VkModel {
     decode: Option<Graph>,
     prefill: Option<Graph>,
     pf: Option<Prefill>,
+    /// Speculative verify (set up on first use; before `vk`: its graph and buffers go first).
+    spec: Option<VkSpec>,
+    /// DFlash draft model fed the captures (before `vk`, as its graphs are).
+    dflash: Option<Box<VkDflash>>,
     vk: Gpu,
     hz: bool,
     d: Dims,
@@ -313,6 +320,22 @@ pub struct VkModel {
     host_pos: usize,
     weight_bytes: usize,
     kvz: Option<VkKvz>,
+    /// The decode body through lm_head and argmax with its dispatches (verify tables).
+    verify_body: Vec<BodyOp>,
+    spec_tried: bool,
+    /// Unrolled layers whose residual output a draft model reads, and the decode step's
+    /// capture row (`cap_ids.len()` x hidden bf16; the prefill and verify have per-token rows).
+    cap_ids: Vec<usize>,
+    cap: Option<Buffer>,
+}
+
+/// Which capture rows a draft model reads: the last decode step's, prefill chunk's or
+/// verify's.
+#[derive(Clone, Copy)]
+pub(crate) enum Rows {
+    Step,
+    Prefill,
+    Verify,
 }
 
 fn bf16_bits(x: f32) -> u16 {
@@ -769,6 +792,12 @@ impl VkModel {
             host_pos: 0,
             weight_bytes,
             kvz: None,
+            verify_body: Vec::new(),
+            spec: None,
+            spec_tried: false,
+            dflash: None,
+            cap_ids: Vec::new(),
+            cap: None,
             d,
             vk,
         };
@@ -830,6 +859,13 @@ impl VkModel {
         let pre: Vec<usize> = body.iter().copied().chain([feed]).collect();
         let decode = self.vk.record(table.addr, &mk(&dec))?;
         let prefill = self.vk.record(table.addr, &mk(&pre))?;
+        self.verify_body = dec
+            .iter()
+            .map(|&i| {
+                let s = &steps[i];
+                BodyOp { op: ops[s.idx], kernel: s.kernel, spec: s.spec, groups: s.groups, hz: false }
+            })
+            .collect();
         self.table = table;
         self.ops = ops;
         self.labels = labels;
@@ -845,6 +881,7 @@ impl VkModel {
     /// The batched prefill (vkprefill.rs) of the decode body `body`.
     fn build_prefill(&self, body: &[OpStep]) -> Result<Prefill> {
         let mut acts: Vec<&Buffer> = vec![&self.h, &self.h2, &self.tmp, &self.proj, &self.act, &self.ebuf];
+        acts.extend(self.cap.as_ref());
         if let Some(g) = &self.gemma {
             acts.extend([&g.raw, &g.buf, &g.tmp]);
         }
@@ -880,6 +917,14 @@ impl VkModel {
             .chain([&self.embed])
             .chain(self.lm_head.iter())
             .chain(self.gemma.iter().flat_map(|g| std::iter::once(&g.proj).chain(g.ple.iter().flat_map(|p| [&p.gate, &p.proj]))))
+    }
+
+    /// The copy of unrolled layer `gi`'s output (at `x`) into the capture row, if captured.
+    fn capture_op(&self, gi: usize, x: u64, ops: &mut Vec<VkOp>, labels: &mut Vec<&'static str>) {
+        let (Some(cap), Some(j)) = (&self.cap, self.cap_ids.iter().position(|&id| id == gi)) else { return };
+        let h = self.d.hidden;
+        ops.push(VkOp { ty: OP_NORM, k: h as i32, i2: 1, x, y: cap.addr + (j * h * 2) as u64, ..Default::default() });
+        labels.push("capture");
     }
 
     fn ops_list(&self) -> (Vec<VkOp>, Vec<&'static str>) {
@@ -978,6 +1023,11 @@ impl VkModel {
                 }
             });
             labels.push(if gi == 0 { "in_proj (embed)" } else { "mixer.in_proj" });
+            // A sandwich layer's output is formed by the next one's in_proj (in its s[1]).
+            if sw && gi > 0 {
+                let residual = ops.last().map_or(0, |o| o.s[1]);
+                self.capture_op(gi - 1, residual, &mut ops, &mut labels);
+            }
             match &l.mixer {
                 Mixer::Std(at) => {
                     let (kc, vc) = &at.kv[pass];
@@ -1119,6 +1169,9 @@ impl VkModel {
                 ..Default::default()
             });
             labels.extend(["mlp.gate_up", "mlp.down"]);
+            if !sw {
+                self.capture_op(gi, self.h.addr, &mut ops, &mut labels);
+            }
             post2 = l.post2.as_ref().map_or(0, |b| b.addr);
         }
         let head = self.lm_head.as_ref().unwrap_or(&self.embed);
@@ -1181,6 +1234,9 @@ impl VkModel {
 
     pub fn reset(&mut self) -> Result<()> {
         self.host_pos = 0;
+        if let Some(d) = self.dflash.as_mut() {
+            d.truncate(0);
+        }
         if let Some(k) = self.kvz.as_mut() {
             k.reset(&self.vk)?;
         }
@@ -1205,10 +1261,6 @@ impl VkModel {
         let mut i = 0;
         if self.pf.is_some() {
             let n = ids.len();
-            let embed = match &self.embed {
-                VMat::Hz { g, .. } => Some(g),
-                _ => None,
-            };
             while i + 1 < n {
                 let Some(c) = self.pf.as_mut().unwrap().prepare(&self.vk, n - 1 - i) else {
                     self.pf = None;
@@ -1217,7 +1269,12 @@ impl VkModel {
                 if let Some(k) = self.kvz.as_mut() {
                     k.reserve(&self.vk, c)?;
                 }
+                let embed = match &self.embed {
+                    VMat::Hz { g, .. } => Some(g),
+                    _ => None,
+                };
                 self.pf.as_mut().unwrap().run(&self.vk, &ids[i..i + c], p0 + i, embed)?;
+                self.df_append(Rows::Prefill, c, p0 + i)?;
                 i += c;
             }
             if self.pf.is_some() {
@@ -1227,6 +1284,7 @@ impl VkModel {
                 let (tok, pos) = self.read_state();
                 ensure!(pos == p0 + n, "position {pos} after the prompt, expected {}", p0 + n);
                 self.host_pos = pos;
+                self.df_append(Rows::Step, 1, pos - 1)?;
                 return Ok(tok);
             }
         }
@@ -1239,19 +1297,23 @@ impl VkModel {
         // (i915's hangcheck drops them silently).
         let (mut left, mut n) = (rest.len() - 1, 1usize);
         while left > 0 {
-            let k = left.min(n);
+            // A drafter reads each token's capture row before the next one overwrites it.
+            let k = if self.dflash.is_some() { 1 } else { left.min(n) };
             self.kvz_reserve(k)?;
             let t = std::time::Instant::now();
             self.vk.submit(&[(self.prefill.as_ref().unwrap(), k)])?;
             let per = t.elapsed().as_secs_f64() / k as f64;
             n = ((0.1 / per.max(1e-6)) as usize).clamp(1, 64);
             left -= k;
+            let done = rest.len() - 1 - left;
+            self.df_append(Rows::Step, 1, p_start + done - 1)?;
         }
         self.kvz_reserve(1)?;
         self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
         let (tok, pos) = self.read_state();
         ensure!(pos == p0 + ids.len(), "position {pos} after the prompt, expected {}", p0 + ids.len());
         self.host_pos = pos;
+        self.df_append(Rows::Step, 1, pos - 1)?;
         Ok(tok)
     }
 
@@ -1262,17 +1324,131 @@ impl VkModel {
         self.vk.submit(&[(self.decode.as_ref().unwrap(), 1)])?;
         let (tok, pos) = self.read_state();
         self.host_pos = pos;
+        self.df_append(Rows::Step, 1, pos - 1)?;
         Ok(tok)
     }
 
     /// Run `n` decode steps in one submission (benchmarks): returns the last token.
     pub fn step_n(&mut self, n: usize) -> Result<u32> {
         ensure!(self.host_pos + n <= self.d.ctx, "context full");
+        if self.dflash.is_some() {
+            ensure!(n > 0, "no steps");
+            for _ in 1..n {
+                self.step()?;
+            }
+            return self.step();
+        }
         self.kvz_reserve(n)?;
         self.vk.submit(&[(self.decode.as_ref().unwrap(), n)])?;
         let (tok, pos) = self.read_state();
         self.host_pos = pos;
         Ok(tok)
+    }
+
+    /// Tokens one `verify` checks (0: not available; AMAF_SPEC_DBG prints why).
+    pub fn spec_tokens(&mut self) -> usize {
+        if !self.spec_tried {
+            self.spec_tried = true;
+            match self.spec_setup() {
+                Ok(s) => self.spec = Some(s),
+                Err(e) if std::env::var_os("AMAF_SPEC_DBG").is_some() => eprintln!("speculative verify off: {e:#}"),
+                Err(_) => {}
+            }
+        }
+        self.spec.as_ref().map_or(0, |_| SPEC_T)
+    }
+
+    fn spec_setup(&self) -> Result<VkSpec> {
+        ensure!(self.gemma.is_none() && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))), "needs attention-only layers");
+        ensure!(self.kvz.is_none(), "not with --kvz");
+        let mut acts = vec![&self.h, &self.h2, &self.tmp, &self.proj, &self.act, &self.ebuf, &self.logits];
+        acts.extend(self.cap.as_ref());
+        acts.dedup_by_key(|b| b.addr);
+        let acts: Vec<Act> = acts.iter().map(|b| Act { addr: b.addr, size: b.size as usize, host: false }).collect();
+        let embed = match &self.embed {
+            VMat::Hz { g, .. } => Some((g, self.ebuf.addr)),
+            _ => None,
+        };
+        VkSpec::new(&self.vk, &self.verify_body, &acts, self.state.addr, embed, &[])
+    }
+
+    /// Speculative step: feed `prev` and the guesses `drafts` (at most `spec_tokens() - 1`),
+    /// return the greedy tokens that follow, identical to as many `step` calls.
+    pub fn verify(&mut self, prev: u32, drafts: &[u32]) -> Result<Vec<u32>> {
+        ensure!(self.spec_tokens() > 0, "speculative verify not available");
+        let p0 = self.host_pos;
+        ensure!(p0 + SPEC_T <= self.d.ctx, "context full ({} positions)", self.d.ctx);
+        let mut ids = vec![prev];
+        ids.extend(drafts.iter().take(SPEC_T - 1));
+        ids.resize(SPEC_T, *ids.last().unwrap());
+        let y = self.spec.as_ref().unwrap().run(&self.vk, &ids, p0)?;
+        let mut a = 1;
+        while a < SPEC_T && a <= drafts.len() && ids[a] == y[a - 1] {
+            a += 1;
+        }
+        self.host_pos = p0 + a;
+        self.df_append(Rows::Verify, a, p0)?;
+        self.vk.write_at(&self.state, 0, &[y[a - 1], self.host_pos as u32])?;
+        Ok(y[..a].to_vec())
+    }
+
+    /// Capture the residual stream after the unrolled layers `ids` (loops count every
+    /// pass) in every graph, for a draft model. Call before the first token.
+    pub fn enable_capture(&mut self, ids: &[usize]) -> Result<()> {
+        ensure!(self.host_pos == 0, "enable_capture at position {}", self.host_pos);
+        ensure!(
+            !self.d.q35 && self.gemma.is_none() && (!self.d.sandwich || self.d.muse.is_some()) && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Std(_))),
+            "layer captures need a pre-norm Llama-like or Muse Glimmer model"
+        );
+        // (A sandwich layer's output is formed by the next layer: not the last one's.)
+        let n = self.layers.len() * self.d.loops - self.d.sandwich as usize;
+        if let Some(&m) = ids.iter().find(|&&i| i >= n) {
+            bail!("capture layer {m}: the model has {n} (unrolled) layers");
+        }
+        self.cap_ids = ids.to_vec();
+        self.cap = (!ids.is_empty()).then(|| self.vk.alloc(ids.len() * self.d.hidden * 2)).transpose()?;
+        self.spec = None;
+        self.spec_tried = false;
+        self.build()
+    }
+
+    /// Load the DFlash drafter (`w`: its tensors; `embed`, `head`: this model's BF16 input
+    /// embedding and lm_head) and feed it the captures from the next token on
+    /// (its target layers captured: `enable_capture`).
+    pub fn attach_dflash(&mut self, cfg: DflashConfig, w: &HashMap<String, RawTensor>, embed: &[u16], head: &[u16]) -> Result<()> {
+        ensure!(self.cap_ids == cfg.target_layer_ids, "the captured layers are not the draft model's");
+        ensure!(self.host_pos == 0, "attach_dflash at position {}", self.host_pos);
+        let max_ctx = self.d.ctx + cfg.block;
+        let d = VkDflash::new(&self.vk, cfg, w, embed, head, max_ctx)?;
+        d.check_target(self.d.hidden, self.d.vocab, self.layers.len() * self.d.loops)?;
+        self.dflash = Some(Box::new(d));
+        Ok(())
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    /// Append `rows` capture rows of positions `pos0 ..` to the drafter's context. A drafter
+    /// ahead of `pos0` (after a rewind) is cut back first; one behind it (after `restore`) is
+    /// left out of step: it drafts nothing until `reset`.
+    fn df_append(&mut self, which: Rows, rows: usize, pos0: usize) -> Result<()> {
+        let Some(d) = self.dflash.as_mut() else { return Ok(()) };
+        let cap = self.cap.as_ref().context("no capture rows")?;
+        let buf = match which {
+            Rows::Step => Some(cap),
+            Rows::Prefill => self.pf.as_mut().and_then(|p| p.rows(cap.addr)).map(|b| &*b),
+            Rows::Verify => self.spec.as_ref().and_then(|s| s.rows(cap.addr)),
+        }
+        .context("no capture rows")?;
+        d.catch_up(&self.vk, buf, row_stride(cap.size as usize), rows, pos0)
+    }
+
+    /// Draft tokens after `prev` (the token the last step / verify returned) from the DFlash
+    /// drafter: `block_size - 1` of them, or none without a drafter in step with the position.
+    pub fn dflash_drafts(&mut self, prev: u32) -> Result<Vec<u32>> {
+        let pos = self.host_pos;
+        self.dflash.as_mut().map_or(Ok(Vec::new()), |d| d.drafts(&self.vk, prev, pos))
     }
 
     pub fn logits(&self) -> Result<Vec<f32>> {
@@ -1284,6 +1460,9 @@ impl VkModel {
         ensure!(self.can_rewind(), "rewind: the model has recurrent state");
         ensure!(p <= self.host_pos, "rewind forward");
         self.host_pos = p;
+        if let Some(d) = self.dflash.as_mut() {
+            d.truncate(p);
+        }
         let b = self.vk.read::<u32>(&self.state, 1)?;
         self.vk.write_at(&self.state, 0, &[b[0], p as u32])
     }
@@ -1553,6 +1732,10 @@ impl VkModel {
             self.vk.write(b, &v.unpack())?;
         }
         self.host_pos = s.pos;
+        // The snapshot has no draft context: no drafts until the next reset.
+        if let Some(d) = self.dflash.as_mut() {
+            d.truncate(0);
+        }
         let t = self.vk.read::<u32>(&self.state, 1)?;
         self.vk.write_at(&self.state, 0, &[t[0], s.pos as u32])
     }

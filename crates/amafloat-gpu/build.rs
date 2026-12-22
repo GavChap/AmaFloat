@@ -17,6 +17,8 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     // Decode ops of the per-op Vulkan engine (amafloat-engine vkfast.rs).
     ("op_gemv", "ops.comp", "K_GEMV", &[]),
     ("op_gemv_hz", "ops.comp", "K_GEMV", &["HZ"]),
+    ("op_gemv_t4", "ops.comp", "K_GEMV", &["SPEC=4"]),
+    ("op_gemv_hz_t4", "ops.comp", "K_GEMV", &["HZ", "SPEC=4"]),
     ("op_attn_std", "ops.comp", "K_ATTN_STD", &[]),
     ("op_attn_std_kvz", "ops.comp", "K_ATTN_STD", &["KVZ"]),
     ("op_misc", "ops.comp", "K_MISC", &[]),
@@ -29,6 +31,17 @@ const VARIANTS: &[(&str, &str, &str, &[&str])] = &[
     ("op_gemv_pfs", "ops.comp", "K_GEMV", &["PF_STAGE"]),
     ("op_gemv_pff", "ops.comp", "K_GEMV", &["PF_FINISH"]),
     ("op_dequant", "ops.comp", "K_GEMV", &["HZ", "PF_DEQUANT"]),
+    // The DFlash 2 drafter (amafloat-engine vkdflash.rs; Vulkan only).
+    ("op_df_rmsnorm", "dflash.comp", "K_RMSNORM", &[]),
+    ("op_df_gather", "dflash.comp", "K_GATHER", &[]),
+    ("op_df_conv", "dflash.comp", "K_CONV", &[]),
+    ("op_df_norm_rope", "dflash.comp", "K_NORM_ROPE", &[]),
+    ("op_df_silu_mul", "dflash.comp", "K_SILU_MUL", &[]),
+    ("op_df_attn", "dflash.comp", "K_ATTN", &[]),
+    ("op_df_merge", "dflash.comp", "K_MERGE", &[]),
+    ("op_df_topk", "dflash.comp", "K_TOPK", &[]),
+    ("op_df_select", "dflash.comp", "K_SELECT", &[]),
+    ("op_df_tobf", "dflash.comp", "K_TOBF", &[]),
 ];
 
 fn main() {
@@ -61,7 +74,7 @@ fn main() {
             sc.spawn(move || {
                 let dst = out.join(format!("{name}{}{}.spv", if u64 { "_u64" } else { "" }, if dp { "_dp" } else { "" }));
                 let status = Command::new(glslc)
-                    .args([if *src == "ops.comp" { "--target-env=vulkan1.2" } else { "--target-env=vulkan1.1" }, "-O", &format!("-DKERNEL={kernel}")])
+                    .args([if *src != "amafloat.comp" { "--target-env=vulkan1.2" } else { "--target-env=vulkan1.1" }, "-O", &format!("-DKERNEL={kernel}")])
                     .args(defs.iter().map(|d| format!("-D{d}")))
                     .args(u64.then_some("-DU64"))
                     .args(dp.then_some("-DDENORM_PRESERVE"))
@@ -85,7 +98,7 @@ fn main() {
 /// macro SPIRV_CROSS_CONSTANT_ID_0, constants 1 and 2 function constants.
 fn msl(glslc: &str, out: &Path) {
     let cross = env::var("SPIRV_CROSS").unwrap_or_else(|_| "spirv-cross".into());
-    let ops: Vec<_> = VARIANTS.iter().filter(|v| v.1 == "ops.comp").flat_map(|v| [(v, false), (v, true)]).collect();
+    let ops: Vec<_> = VARIANTS.iter().filter(|v| v.1 == "ops.comp" && !v.3.contains(&"SPEC=4")).flat_map(|v| [(v, false), (v, true)]).collect();
     std::thread::scope(|sc| {
         for &(&(name, src, kernel, defs), u64) in &ops {
             let cross = &cross;
@@ -134,7 +147,7 @@ fn metal_emu(out: &Path) {
     let tools = Path::new("tools/metal-emu");
     println!("cargo:rerun-if-changed=tools/metal-emu");
     let py = env::var("PYTHON").unwrap_or_else(|_| "python3".into());
-    let names: Vec<&str> = VARIANTS.iter().filter(|v| v.1 == "ops.comp").map(|v| v.0).collect();
+    let names: Vec<&str> = VARIANTS.iter().filter(|v| v.1 == "ops.comp" && !v.3.contains(&"SPEC=4")).map(|v| v.0).collect();
     let mut b = cc::Build::new();
     b.cpp(true).std("c++20").opt_level(2).flag_if_supported("-ffp-contract=off").flag("-pthread").warnings(false);
     // Threadgroup arrays sized by the x staging length (uvec4) get this many elements x 4.

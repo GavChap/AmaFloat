@@ -121,144 +121,10 @@ fn lfm3() -> tempfile::TempDir {
 /// Muse Glimmer: 3 sliding (window 8, RoPE) and 1 global NoPE layer, per-channel attention
 /// gates, weightless q / k norms (q scaled), sandwich (1 + w) norms with their own eps, a
 /// normed embedding, the logit multiplier and softcap; H 256, untied head.
-fn muse() -> tempfile::TempDir {
-    let (h, f, nh, nkv, hd) = (256, 768, 4, 2, 64);
-    let mut r = Rng(6);
-    let mut st = St::default();
-    let m = "model.language_model";
-    st.bf(&mut r, &format!("{m}.embed_tokens.weight"), &[VOCAB, h], 1.0, 0.0);
-    st.bf(&mut r, &format!("{m}.norm.weight"), &[h], 0.1, 1.0);
-    st.bf(&mut r, "lm_head.weight", &[VOCAB, h], 4.0, 0.0);
-    let types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
-    for l in 0..types.len() {
-        let p = format!("{m}.layers.{l}");
-        for n in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"] {
-            st.bf(&mut r, &format!("{p}.{n}.weight"), &[h], 0.3, 0.0);
-        }
-        let a = format!("{p}.self_attn");
-        st.bf(&mut r, &format!("{a}.q_proj.weight"), &[nh * hd, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{a}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{a}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{a}.gate_proj.weight"), &[nh * hd, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{a}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
-        st.bf(&mut r, &format!("{p}.mlp.gate_proj.weight"), &[f, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{p}.mlp.up_proj.weight"), &[f, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{p}.mlp.down_proj.weight"), &[h, f], 1.0, 0.0);
-    }
-    let cfg = json!({
-        "model_type": "muse_glimmer",
-        "text_config": {
-            "model_type": "muse_glimmer_text", "hidden_size": h, "intermediate_size": f, "num_hidden_layers": types.len(),
-            "num_attention_heads": nh, "num_key_value_heads": nkv, "head_dim": hd, "rms_norm_eps": 1e-5,
-            "post_norm_eps": 1e-8, "qk_scale_factor": 3.87, "output_multiplier": 0.196, "final_logit_softcapping": 20.0,
-            "vocab_size": VOCAB, "tie_word_embeddings": false, "sliding_window": 8, "layer_types": types,
-            "layer_rope_theta": [5e5, 5e5, 5e5, 0], "rope_parameters": {"rope_type": "default", "rope_theta": 5e5},
-        },
-    });
-    model_dir(cfg, &st)
-}
-
 /// Qwen4 MoE: a Gated DeltaNet layer with n-gram PLE, then a QSA layer (budget 2 groups of
 /// 4, so the selection runs after 12 tokens); 2 streams, 8 experts top 2.
 fn qwen4() -> tempfile::TempDir {
     qwen4_like(false)
-}
-
-/// `zero_kv`: zero K channels 100..104 (past the rotary dims) and V channels 7, 9 (KVZ: K rows
-/// raw in the overflow pool, escapes in V).
-fn qwen4_like(zero_kv: bool) -> tempfile::TempDir {
-    let (h, ns, lr, nh, nkv, hd) = (256, 2, 256, 2, 1, 256);
-    let (nk, nv, dk, dv, ne, im, ni, di) = (2, 2, 128, 128, 8, 256, 2, 128);
-    let nsh = ns * h;
-    let mut r = Rng(2);
-    let mut st = St::default();
-    let p = "model.language_model";
-    let hc = |st: &mut St, r: &mut Rng, pre: &str, inject: bool| {
-        st.f32(r, &format!("{pre}.hc_norm.weight"), &[nsh], 0.1, 0.0);
-        st.bf(r, &format!("{pre}.input_mix_weight_down.weight"), &[lr, nsh], 1.0, 0.0);
-        st.bf(r, &format!("{pre}.input_mix_weight_up.weight"), &[nsh, lr], 1.0, 0.0);
-        if inject {
-            st.bf(r, &format!("{pre}.block_inject_weight.weight"), &[ns, nsh], 1.0, 0.0);
-        }
-    };
-    for (i, attn) in [false, true].into_iter().enumerate() {
-        let l = format!("{p}.layers.{i}");
-        hc(&mut st, &mut r, &format!("{l}.attn_hyper_connection"), true);
-        hc(&mut st, &mut r, &format!("{l}.mlp_hyper_connection"), true);
-        if attn {
-            let x = format!("{l}.self_attn");
-            st.bf(&mut r, &format!("{x}.q_proj.weight"), &[nh * 2 * hd, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{x}.k_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{x}.v_proj.weight"), &[nkv * hd, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{x}.o_proj.weight"), &[h, nh * hd], 1.0, 0.0);
-            if zero_kv {
-                let n = st.0.len();
-                for (t, chans) in [(n - 3, [100, 101, 102, 103].as_slice()), (n - 2, [7, 9].as_slice())] {
-                    for &c in chans {
-                        st.0[t].3[c * h * 2..(c + 1) * h * 2].fill(0);
-                    }
-                }
-            }
-            st.f32(&mut r, &format!("{x}.q_norm.weight"), &[hd], 0.1, 0.0);
-            st.f32(&mut r, &format!("{x}.k_norm.weight"), &[hd], 0.1, 0.0);
-            st.bf(&mut r, &format!("{x}.indexer.index_qk_proj.weight"), &[ni * di + di, h], 1.0, 0.0);
-            st.f32(&mut r, &format!("{x}.indexer.q_layernorm.weight"), &[di], 0.1, 0.0);
-            st.f32(&mut r, &format!("{x}.indexer.k_layernorm.weight"), &[di], 0.1, 0.0);
-        } else {
-            let x = format!("{l}.linear_attn");
-            let cd = 2 * nk * dk + nv * dv;
-            st.bf(&mut r, &format!("{x}.in_proj_qkv.weight"), &[cd, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{x}.in_proj_z.weight"), &[nv * dv, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{x}.in_proj_b.weight"), &[nv, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{x}.in_proj_a.weight"), &[nv, h], 1.0, 0.0);
-            st.bf(&mut r, &format!("{x}.out_proj.weight"), &[h, nv * dv], 1.0, 0.0);
-            st.f32(&mut r, &format!("{x}.conv1d.weight"), &[cd, 1, 4], 0.5, 0.0);
-            st.f32(&mut r, &format!("{x}.A_log"), &[nv], 0.5, 0.0);
-            st.f32(&mut r, &format!("{x}.dt_bias"), &[nv], 0.5, 0.0);
-            st.f32(&mut r, &format!("{x}.norm.weight"), &[dv], 0.1, 1.0);
-            let q = format!("{l}.ple");
-            let sizes = [101i64, 103];
-            st.bf(&mut r, &format!("{q}.ple_embedding.ngram_embedding.weight"), &[204, 128], 1.0, 0.0);
-            st.i64(&format!("{q}.ple_embedding.layer_multipliers"), &[1000003, 999983, 998111]);
-            st.i64(&format!("{q}.ple_embedding.ngram_heads_vocab_sizes"), &sizes);
-            st.i64(&format!("{q}.ple_embedding.ngram_heads_offsets"), &[0, sizes[0]]);
-            st.bf(&mut r, &format!("{q}.key_proj.weight"), &[nsh, 256], 1.0, 0.0);
-            st.bf(&mut r, &format!("{q}.value_proj.weight"), &[h, 256], 1.0, 0.0);
-            for n in ["norm_key", "norm_query", "norm_conv"] {
-                st.f32(&mut r, &format!("{q}.{n}.weight"), &[nsh], 0.1, 0.0);
-            }
-            st.f32(&mut r, &format!("{q}.conv1d.weight"), &[nsh, 1, 4], 0.5, 0.0);
-        }
-        let m = format!("{l}.mlp");
-        st.bf(&mut r, &format!("{m}.gate.weight"), &[ne, h], 4.0, 0.0);
-        st.bf(&mut r, &format!("{m}.experts.gate_up_proj"), &[ne, 2 * im, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{m}.experts.down_proj"), &[ne, h, im], 1.0, 0.0);
-        st.bf(&mut r, &format!("{m}.shared_expert.gate_proj.weight"), &[im, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{m}.shared_expert.up_proj.weight"), &[im, h], 1.0, 0.0);
-        st.bf(&mut r, &format!("{m}.shared_expert.down_proj.weight"), &[h, im], 1.0, 0.0);
-        st.bf(&mut r, &format!("{m}.shared_expert_gate.weight"), &[1, h], 1.0, 0.0);
-    }
-    st.bf(&mut r, &format!("{p}.embed_tokens.weight"), &[VOCAB, h], 1.0 * (h as f32).sqrt(), 0.0);
-    st.bf(&mut r, "lm_head.weight", &[VOCAB, h], 4.0, 0.0);
-    hc(&mut st, &mut r, &format!("{p}.hyper_connection_mixer"), false);
-    let cfg = json!({
-        "architectures": ["Qwen4MoeForCausalLM"],
-        "model_type": "qwen4_moe",
-        "text_config": {
-            "model_type": "qwen4_moe_text", "hidden_size": h, "num_hidden_layers": 2, "num_attention_heads": nh,
-            "num_key_value_heads": nkv, "head_dim": hd, "rms_norm_eps": 1e-6, "vocab_size": VOCAB,
-            "layer_types": ["linear_attention", "indexed_attention"], "linear_conv_kernel_dim": 4,
-            "linear_key_head_dim": dk, "linear_num_key_heads": nk, "linear_num_value_heads": nv,
-            "linear_value_head_dim": dv, "rope_parameters": {"rope_theta": 1e6, "partial_rotary_factor": 0.25},
-            "eos_token_id": 256, "num_experts": ne, "num_experts_per_tok": 2, "moe_intermediate_size": im,
-            "shared_expert_intermediate_size": im, "norm_topk_prob": true, "hc_count": ns, "hc_lowrank": lr,
-            "ple_layer_ids": [1], "ple_conv_kernel_size": 4, "ngram_size": 3, "heads_per_ngram": 1,
-            "indexer_n_heads": ni, "indexer_kv_heads": 1, "indexer_head_dim": di, "indexer_budget": 8,
-            "indexer_compress_ratio": 4, "output_gate_type": "sigmoid", "hidden_act": "silu",
-            "tie_word_embeddings": false,
-        },
-    });
-    model_dir(cfg, &st)
 }
 
 fn args(model: &Path, engine: Engine, hz: bool) -> EngineArgs {
@@ -470,7 +336,7 @@ fn muse_glimmer_4_layers() {
     if !have_vulkan() {
         return;
     }
-    let d = muse();
+    let d = muse_like();
     #[cfg(feature = "cuda")]
     {
         let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
@@ -691,4 +557,170 @@ fn prefill_dynamic_cache_and_fallback() {
     let qworst = qlog.iter().zip(&qlog_seq).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(qworst <= 0.1, "qwen4 fallback max |logit diff| {qworst}");
     assert!(qtok == qtok_seq || (qlog_seq[qtok_seq as usize] - qlog_seq[qtok as usize]) <= qworst);
+}
+
+/// Speculative verify: the tokens of plain decoding, with wrong, partly right and right drafts.
+fn verify_same(dir: &Path) {
+    if !have_vulkan() {
+        return;
+    }
+    for hz in [false, true] {
+        let mut r = runtime::load(&args(dir, Engine::Fast, hz)).unwrap().runner;
+        let (want, _) = greedy(&mut r, 40);
+        let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+        r.reset().unwrap();
+        let first = r.feed(&prompt).unwrap();
+        let t = r.spec_tokens();
+        assert_eq!(t, 4);
+        let (mut got, mut round) = (vec![first], 0);
+        while got.len() < 36 {
+            let n = got.len();
+            // 0..=3 right guesses, then wrong ones.
+            let drafts: Vec<u32> = (0..t - 1).map(|i| if i < round % t { want[n + i] } else { (want[n + i] + 1) % 500 }).collect();
+            let out = r.verify(*got.last().unwrap(), &drafts).unwrap();
+            assert_eq!(out.len(), (round % t + 1).min(t), "hz {hz} round {round}");
+            got.extend(out);
+            round += 1;
+        }
+        assert_eq!(got[..36], want[..36], "hz {hz}");
+        // Plain steps go on after a verify.
+        let n = got.len();
+        let next = r.feed(&[got[n - 1]]).unwrap();
+        assert_eq!(next, want[n], "hz {hz}: step after verify");
+    }
+}
+
+#[test]
+fn verify_qwen3() {
+    verify_same(qwen3().path());
+}
+
+#[test]
+fn verify_nanbeige() {
+    verify_same(nanbeige().path());
+}
+
+#[test]
+fn verify_muse() {
+    verify_same(muse_like().path());
+}
+
+/// The Vulkan drafter against the z-lab reference fixtures (scripts/dflash2/make_fixture.py),
+/// as tests/dflash_cuda.rs holds the CUDA one.
+fn drafter_matches(name: &str, bound: f32) {
+    use amafloat_engine::loader::load_raw;
+    use amafloat_engine::vkdflash::{DflashConfig, VkDflash};
+    use amafloat_gpu::device::{Api, Gpu};
+    // The drafter's kernels are Vulkan only.
+    if !have_vulkan() || backend() == Backend::Metal {
+        return;
+    }
+    let f = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    let cfg = DflashConfig::from_file(&f.join("draft/config.json")).unwrap();
+    let w = load_raw(&[f.join("draft/model.safetensors")], "").unwrap();
+    let t = load_raw(&[f.join("target.safetensors")], "").unwrap();
+    let (embed, head) = (t["model.embed_tokens.weight"].bf16().unwrap(), t["lm_head.weight"].bf16().unwrap());
+    let vk = Gpu::new(Api::Vulkan, None).unwrap();
+    let mut d = VkDflash::new(&vk, cfg.clone(), &w, &embed, &head, 256).unwrap();
+    let fx: serde_json::Value = serde_json::from_slice(&std::fs::read(f.join("cycles.json")).unwrap()).unwrap();
+    let nums = |v: &serde_json::Value| -> Vec<f32> {
+        v.as_array().unwrap().iter().flat_map(|r| r.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32)).collect()
+    };
+    let append = |d: &mut VkDflash, v: &serde_json::Value| {
+        let r: Vec<u16> = nums(v).into_iter().map(bf16).collect();
+        let n = r.len() / (cfg.target_layer_ids.len() * cfg.hidden);
+        if n > 0 {
+            let buf = vk.upload(&r).unwrap();
+            let pos0 = d.len();
+            d.append(&vk, &buf, cfg.target_layer_ids.len() * cfg.hidden * 2, n, pos0).unwrap();
+        }
+    };
+    append(&mut d, &fx["feats"]);
+    let (mut same, mut total) = (0, 0);
+    for (ci, c) in fx["cycles"].as_array().unwrap().iter().enumerate() {
+        append(&mut d, &c["append"]);
+        let pos = c["pos"].as_u64().unwrap() as usize;
+        assert_eq!(d.len(), pos, "cycle {ci}: context length");
+        let drafts = d.propose(&vk, c["anchor"].as_u64().unwrap() as u32, pos).unwrap();
+        let want: Vec<u32> = c["drafts"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+        let (hid, rf) = (d.draft_hidden(&vk).unwrap(), nums(&c["draft_hidden"]));
+        assert_eq!(hid.len(), rf.len(), "cycle {ci}: draft hidden size");
+        let err = hid.iter().zip(&rf).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let bf16_err = c["bf16_err"].as_f64().unwrap() as f32;
+        eprintln!("cycle {ci}: hidden max |diff| {err:.4} (BF16 reference {bf16_err:.4}), drafts {drafts:?} ref {want:?}");
+        assert!(err <= bound * bf16_err, "cycle {ci}: draft hidden off by {err}, the BF16 reference by {bf16_err}");
+        total += c["bf16_same"].as_u64().unwrap() as usize;
+        let alt = c["bf16_drafts"].as_array();
+        same += drafts.iter().zip(&want).enumerate().filter(|&(j, (a, b))| a == b || alt.is_some_and(|x| x[j].as_u64() == Some(u64::from(*a)))).count();
+    }
+    assert!(same + 1 >= total, "drafts: {same} positions agree with the fp32 reference, its BF16 run {total}");
+}
+
+#[test]
+fn drafter_matches_reference() {
+    drafter_matches("dflash2", 1.25);
+}
+
+#[test]
+fn sliding_drafter_matches_reference() {
+    drafter_matches("dflash2_sliding", 1.25);
+}
+
+/// With a drafter attached (captures, context appends): the tokens of the plain run, from
+/// plain steps and from its drafts + verify, and the same drafts at the same positions.
+fn dflash_same(dir: &Path, ids: &[usize]) {
+    // The drafter's kernels are Vulkan only.
+    if !have_vulkan() || backend() == Backend::Metal {
+        return;
+    }
+    let drafter = common::drafter(ids);
+    for hz in [false, true] {
+        let (want, _) = greedy(&mut runtime::load(&args(dir, Engine::Fast, hz)).unwrap().runner, 40);
+        let mut a = args(dir, Engine::Fast, hz);
+        a.dflash = Some(drafter.path().to_path_buf());
+        let mut r = runtime::load(&a).unwrap().runner;
+        assert!(r.has_dflash());
+        let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+        let mut plain = vec![r.feed(&prompt).unwrap()];
+        let mut drafts = Vec::new();
+        for _ in 0..36 {
+            drafts.push(r.dflash_drafts(*plain.last().unwrap()).unwrap());
+            assert!(!drafts.last().unwrap().is_empty(), "hz {hz}: the drafter is out of step");
+            plain.push(r.next(*plain.last().unwrap()).unwrap());
+        }
+        assert_eq!(plain[..36], want[..36], "hz {hz}: plain steps");
+        r.reset().unwrap();
+        let mut got = vec![r.feed(&prompt).unwrap()];
+        assert_eq!(r.spec_tokens(), 4);
+        while got.len() < 36 {
+            let prev = *got.last().unwrap();
+            let d = r.dflash_drafts(prev).unwrap();
+            assert_eq!(d, drafts[got.len() - 1], "hz {hz}: drafts after {} tokens", got.len());
+            // The drafter's guesses, then right ones now and then, so verifies of every length append.
+            let n = got.len();
+            let guess = if n % 3 == 0 { d } else { want[n..(n + 1 + n % 3).min(40)].to_vec() };
+            got.extend(r.verify(prev, &guess).unwrap());
+        }
+        assert_eq!(got[..36], want[..36], "hz {hz}: verify");
+    }
+}
+
+#[test]
+fn dflash_qwen3() {
+    dflash_same(qwen3().path(), &[0, 1]);
+}
+
+#[test]
+fn dflash_muse() {
+    dflash_same(muse_like().path(), &[0, 2]);
+}
+
+#[test]
+fn verify_qwen4() {
+    verify_same(common::qwen4_like(false).path());
+}
+
+#[test]
+fn dflash_qwen4() {
+    dflash_same(common::qwen4_like(false).path(), &[0, 1]);
 }
