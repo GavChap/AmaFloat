@@ -334,6 +334,43 @@ def quantized_model(seed=5):
     return m.to(torch.bfloat16)
 
 
+def test_host_streaming_and_weight_patches():
+    ref = quantized_model().cuda()
+    x = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, unit_elems=1 << 16, host_streaming=True)
+    m.cuda()
+    assert cm.host_streaming and all(entry.blob.device.type == "cpu" for entry in cm.entries)
+    assert cm.stats()["staging_bytes"] > 0
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+
+    patched = copy.deepcopy(ref)
+    with torch.no_grad():
+        patched[0].weight.add_(0.125)
+    want_patched = run(patched, x)
+
+    def transform(entry, weight):
+        if entry.name == "0":
+            weight.add_(0.125)
+
+    cm.set_weight_transform(transform)
+    for budget in [0, 10**9, 0]:
+        cm.set_budget(budget)
+        for a, b in zip(want_patched, run(m, x)):
+            assert torch.equal(a, b)
+        assert all(entry.blob.device.type == "cpu" for entry in cm.entries)
+    cm.offload()
+    assert cm.stats()["vram_bytes"] == 0
+    cm.onload()
+    for a, b in zip(want_patched, run(m, x)):
+        assert torch.equal(a, b)
+    cm.set_weight_transform(None)
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+
+
 def test_grid_weights_decode_exactly(tmp_path):
     ref = quantized_model().cuda()
     x = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16)
