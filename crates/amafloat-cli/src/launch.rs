@@ -1,7 +1,7 @@
 use crate::catalog;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::{env, path::PathBuf, process::Command};
+use std::{env, io::IsTerminal, path::PathBuf, process::Command};
 
 #[derive(clap::Args)]
 pub struct Options {
@@ -20,6 +20,16 @@ pub struct Options {
     /// Layer counts in device order, e.g. 10,18.
     #[arg(long, requires = "gpus")]
     gpu_layers: Option<String>,
+    /// Keep the last N layers in host RAM; without a number, as many as do not fit in VRAM (CUDA builds).
+    #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "auto", value_parser = layers)]
+    offload: Option<String>,
+    /// Who computes with the offloaded layers: the GPU over PCIe, or the CPU on BF16 or compressed weights.
+    #[arg(long, value_parser = ["pcie", "cpu", "cpu-hz"], requires = "offload")]
+    offload_mode: Option<String>,
+}
+
+fn layers(v: &str) -> Result<String, String> {
+    if v == "auto" || v.parse::<usize>().is_ok() { Ok(v.to_owned()) } else { Err("a number of layers or auto (put the model before --offload)".into()) }
 }
 
 pub enum Mode {
@@ -53,8 +63,13 @@ fn probe(backend: Option<&str>, gpus: Option<&str>) -> Result<Device> {
     let out = cmd.output().context("Cannot start amafloat-run. Check your GPU driver and runtime libraries.")?;
     ensure!(out.status.success(), "GPU check failed. Check your graphics driver and installed backend.\n{}", String::from_utf8_lossy(&out.stderr));
     let device: Device = serde_json::from_slice(&out.stdout).context("Install matching versions of amafloat and amafloat-run")?;
-    eprintln!("{} ({}){}", device.name, device.backend, device.free_mib.map(|m| format!(" · {m} MiB available")).unwrap_or_default());
     Ok(device)
+}
+
+impl Device {
+    fn describe(&self) -> String {
+        format!("{} ({}){}", self.name, self.backend, self.free_mib.map(|m| format!(" · {m} MiB available")).unwrap_or_default())
+    }
 }
 
 pub fn doctor() -> Result<()> {
@@ -63,7 +78,7 @@ pub fn doctor() -> Result<()> {
         println!("{}", binary(program)?.display());
     }
     ensure!(Command::new("curl").args(["-q", "--version"]).output().is_ok_and(|o| o.status.success()), "Install curl for model downloads");
-    probe(None, None)?;
+    eprintln!("{}", probe(None, None)?.describe());
     Ok(())
 }
 
@@ -79,27 +94,43 @@ pub fn start(options: Options, mode: Mode) -> Result<()> {
     let mut cmd = Command::new(binary(if matches!(mode, Mode::Serve) { "serve" } else { "run" })?);
     let path = PathBuf::from(&options.model);
     let single = path.is_file();
+    let local = path.exists();
     if single {
         ensure!(
             matches!(path.extension().and_then(|s| s.to_str()), Some("amaf" | "safetensors")),
             "Expected .amaf or .safetensors weights alongside config.json and tokenizer.json"
         );
     }
-    let model = if path.exists() { None } else { Some(crate::hub::lookup(&options.model)?) };
+    let model = if local { None } else { Some(crate::hub::lookup(&options.model)?) };
     let device = probe(options.backend.as_deref(), options.gpus.as_deref())?;
+    // The chat shows the GPU in its header.
+    let tui = matches!(mode, Mode::Chat) && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if !tui {
+        eprintln!("{}", device.describe());
+    }
     if let Some(ids) = options.gpus {
         cmd.args(["--gpus", &ids]);
     }
     if let Some(counts) = options.gpu_layers {
         cmd.args(["--gpu-layers", &counts]);
     };
+    let offload = options.offload.is_some();
+    if let Some(n) = options.offload {
+        cmd.args(["--offload", &n]);
+    }
+    if let Some(m) = options.offload_mode {
+        cmd.args(["--offload-mode", &m]);
+    }
     let estimate = model.as_ref().map_or(0, |m| m.weights_mib);
     let ctx = options.ctx.unwrap_or_else(|| context(device.free_mib, estimate));
     let dir = if let Some(m) = model {
         if let Some(free) = device.free_mib
             && free < estimate
+            && !offload
         {
-            eprintln!("Estimated compressed weights: {estimate} MiB, available: {free} MiB. The model may not fit.");
+            eprintln!(
+                "Estimated compressed weights: {estimate} MiB, available: {free} MiB. The model may not fit; CUDA builds can keep layers in host RAM (--offload)."
+            );
         }
         if matches!(mode, Mode::Serve) {
             cmd.arg("--alias").arg(&options.model);
@@ -118,7 +149,10 @@ pub fn start(options: Options, mode: Mode) -> Result<()> {
     }
     match mode {
         Mode::Chat => {
-            cmd.args(["--interactive", "--max-tokens", "1024"]);
+            cmd.args(["--interactive", "--max-tokens", "1024", "--gpu-name", &format!("{} ({})", device.name, device.backend)]);
+            if !local {
+                cmd.args(["--title", &options.model]);
+            }
         }
         Mode::Benchmark => {
             cmd.args(["--ignore-eos", "--max-tokens", "128"]);

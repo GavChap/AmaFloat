@@ -1,0 +1,24 @@
+name: Publish nodes to Comfy Registry
+# comfyui/ as the version in comfyui/pyproject.toml. Needs the secret REGISTRY_ACCESS_TOKEN
+# (API key of the publisher, registry.comfy.org) and the amafloat-torch version of comfyui/requirements.txt on PyPI.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: amafloat-torch is on PyPI
+        run: |
+          version=$(grep -oP '^amafloat-torch>=\K[0-9.]+' comfyui/requirements.txt)
+          curl -fsSL "https://pypi.org/pypi/amafloat-torch/$version/json" -o /dev/null
+      - name: Publish
+        working-directory: comfyui
+        env:
+          TOKEN: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+        run: |
+          test -n "$TOKEN" || { echo "::error::Set the secret REGISTRY_ACCESS_TOKEN"; exit 1; }
+          uvx --from comfy-cli comfy --skip-prompt --no-enable-telemetry node publish --token "$TOKEN"

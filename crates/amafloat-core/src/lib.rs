@@ -6,6 +6,7 @@
 compile_error!("amafloat assumes a little-endian target");
 
 pub mod bits;
+pub mod blockcodec;
 pub mod codec;
 pub mod container;
 pub mod cpu;
@@ -14,7 +15,11 @@ pub mod hgemv;
 pub mod hgemv2;
 pub mod hgemv_cb;
 pub mod huffman;
+pub mod lohi;
 pub mod rowint;
 pub mod safetensors;
+pub mod shared_dict;
+pub mod statez;
 pub mod stats;
+pub mod tilebook;
 pub mod varbit;

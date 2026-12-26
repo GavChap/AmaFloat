@@ -8,14 +8,18 @@ pub mod chat;
 pub mod dflash;
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 pub mod dflash_config;
+pub mod dory;
 #[cfg(feature = "cuda")]
 pub mod fast;
 #[cfg(feature = "cuda")]
 pub mod fast_q4;
 pub mod grammar;
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+mod kvz;
 pub mod llama;
 pub mod loader;
 pub mod mock;
+pub mod offload;
 pub mod qwen35;
 pub mod qwen4;
 pub mod runtime;
@@ -23,6 +27,7 @@ pub mod sampling;
 pub mod snapshot;
 pub mod spec;
 pub mod tools;
+pub mod tui;
 #[cfg(feature = "gpu")]
 pub mod vkdflash;
 #[cfg(feature = "gpu")]
@@ -41,12 +46,14 @@ pub const DEFAULT_CONTEXT: usize = 4096;
 
 /// A supported model family, from its `config.json`.
 pub enum Arch {
-    /// Qwen3.5: hybrid Gated DeltaNet + gated attention.
+    /// Qwen3.5: hybrid Gated DeltaNet + gated attention; SenseNova-Loop, its looped variant.
     Qwen35 { cfg: qwen35::Config, tied: bool },
     /// Llama-like: Llama, Mistral, Qwen2/2.5, Qwen3, ...
     Llama(llama::Config),
     /// Qwen4 MoE: hyper-connections, Gated DeltaNet + QSA attention, routed experts, PLE.
     Qwen4(qwen4::Config),
+    /// Dory 2.0: looped Gated DeltaProduct + attention, modulated per pass.
+    Dory(dory::Config),
 }
 
 impl Arch {
@@ -66,10 +73,16 @@ impl Arch {
             qwen4::Config::from_file(&path).map(Arch::Qwen4)
         } else if llama::MODEL_TYPES.contains(&ty) {
             llama::Config::from_file(&path).map(Arch::Llama)
-        } else if ty.starts_with("qwen3_5") {
+        } else if ty.starts_with("qwen3_5") || ty == "sensenova_loop" {
             qwen35::Config::from_file(&path).map(|(cfg, tied)| Arch::Qwen35 { cfg, tied })
+        } else if ty == "dory2" {
+            dory::Config::from_file(&path).map(Arch::Dory)
         } else {
-            anyhow::bail!("model_type {ty:?} in {} is not supported (supported: qwen3_5, qwen4_moe, {})", path.display(), llama::MODEL_TYPES.join(", "));
+            anyhow::bail!(
+                "model_type {ty:?} in {} is not supported (supported: qwen3_5, sensenova_loop, qwen4_moe, dory2, {})",
+                path.display(),
+                llama::MODEL_TYPES.join(", ")
+            );
         };
         res.with_context(|| format!("model_type {ty:?}: unsupported config in {}", path.display()))
     }
@@ -79,7 +92,7 @@ impl Arch {
         match self {
             Arch::Qwen35 { .. } | Arch::Qwen4(_) => "model.language_model.",
             Arch::Llama(c) if matches!(c.family, llama::Family::Gemma4 | llama::Family::Muse) => "model.language_model.",
-            Arch::Llama(_) => "",
+            Arch::Llama(_) | Arch::Dory(_) => "",
         }
     }
 }

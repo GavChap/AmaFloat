@@ -7,8 +7,109 @@ Benchmark numbers come from the commits that introduced them; current results li
 
 ## [Unreleased]
 
-- ComfyUI: support LoRA weight patches on compressed diffusion models, including streamed and resident decoded weights.
-- ComfyUI: optionally stream compressed weights from pinned host RAM through double-buffered CUDA staging and decode slots, enabling models larger than VRAM.
+- ComfyUI nodes 0.3.1: the original model works again after *AmaFloat Compress Model* in the same session, on its own, with
+  LoRAs or in the same workflow. It failed with *Cannot copy out of meta tensor*. It now runs from the compressed
+  weights, with the same images.
+- ComfyUI nodes 0.3.1, with `--disable-dynamic-vram`: compressing a model that had just run with a LoRA no longer keeps the
+  LoRA in the compressed weights.
+- The one-command ComfyUI installer also installs the **AmaFloat LoRA** node, which was missing.
+
+## [0.3.0] - 2026-12-26
+
+- **The conversation cache works with Qwen4 MoE and Dory 2.0:** Qwen4 on CUDA (also split over several GPUs), Vulkan and
+  Metal, with `--kvz`, `--kv-host` and `--expert-cache`; Dory 2.0 on CUDA. Coming back to an earlier chat, or its next
+  turn, no longer processes the whole prompt again. A restored chat continues with bit-identical logits.
+- **The conversation cache works with `--kvz`** on CUDA, Vulkan and Metal: switching back to an earlier chat no longer
+  processes its prompt again, and on CUDA attention-only models can now reuse any shared prefix with `--kvz`. Saved states
+  are byte-identical to those of the plain KV cache. Rows dropped by a rewind no longer pile up in the overflow pool.
+- **`amafloat-serve --cachez`:** the conversation cache compressed without loss to about 2/3 of its RAM: KV rows to 0.65x,
+  Gated DeltaNet states to 0.73-0.74x. Restored chats continue with the same tokens and logits, checked by SHA-256 and
+  over a 200-token run on Qwen3.5-0.8B. Chats are compressed in the background, so a request waits only for the
+  decompression of the chat it returns to (0.02-0.12 s for 1k-3k tokens). Decoding is up to 3 % slower while a chat is
+  being compressed and unchanged otherwise. New metric `amafloat_cache_raw_bytes` ([README](README.md#cachez)).
+- **NVIDIA Dory 2.0** (`dory2`, Nemotron-Labs-Dory2.0-4B) on CUDA: a hybrid model that runs 24 of its 52 layers up to
+  four times per token (`AMAF_LOOPS=1..4`, default from the config). With `--hz` and batched prefill, both bit-identical
+  to BF16 on the 4B. On a free T4 `--hz` takes 6066 MiB instead of 8242 MiB and decodes at 10.7 instead of
+  13.9 tok/s. One GPU; not yet with `--kvz`, `--mtp`, `--spec`, `--dflash`, `--offload`, `serve --parallel`, Vulkan
+  or Metal. Weights:
+  [AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat](https://huggingface.co/AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat).
+- **Dense models larger than VRAM (CUDA):** `--offload [N]` keeps the last layers in host RAM, by default as many as do
+  not fit. `--offload-mode` picks who computes with them: the GPU over PCIe (`pcie`), or the CPU on BF16 (`cpu`) or
+  Huffman-coded weights (`cpu-hz`) ([docs](docs/cli.md#models-larger-than-vram)).
+- **SenseNova-Loop** (`sensenova_loop`, SenseNova-Loop-9B; text only) on CUDA, Vulkan and Metal: looped layers with
+  shared weights, two residual streams with hyper-connections, YaRN RoPE. With `--hz`, `--kvz`, batched prefill,
+  snapshots and `serve --parallel`; speculative decoding (`--spec`, `--mtp`) and layer splitting over several GPUs (`--gpus`) on CUDA. On a free T4
+  the 9B runs with `--hz` in 12754 MiB (BF16 does not fit) and picks the same greedy token as the model's own code on
+  64 of 64 steps. Weights: [AmaLS367/SenseNova-Loop-9B-AmaFloat](https://huggingface.co/AmaLS367/SenseNova-Loop-9B-AmaFloat).
+- **`--kvz` on CUDA is bit-identical to the plain KV cache again.** The attention keys were split over idle GPU blocks
+  into a different number of parts with and without `--kvz`, so the last bits of the logits could differ (Qwen3.5,
+  Gemma 4 and models with many heads, such as Qwen3-0.6B). Both now use the same split, and a new test compares every
+  logit. Plain decoding on the RTX 3050: Qwen3-0.6B −3 %, Qwen3.5-0.8B +2 %, Gemma 4 E2B +1 %.
+- **`amafloat scan`:** finds compressible patterns in `.gguf`, `.safetensors` and `.amaf` models and prices them in
+  bytes, with a JSON report. Each finding says whether it is only a potential saving or one with a codec behind it
+  ([docs](docs/cli.md)).
+- **Identical tensors are stored once** in `.amaf`; existing readers open such files unchanged.
+- **`.amaf` v6, `tile_book`:** quantized weights (packed AWQ / GPTQ int4, INT8, FP8) get a Huffman table per
+  quantizer group instead of one per tensor; the group shape is found from the data. On one-layer samples, the
+  file shrinks by 11.8 % instead of 8.8 % for Qwen2.5-7B AWQ, 16.0 % instead of 15.4 % for its GPTQ-Int4 and
+  17.6 % instead of 16.7 % for Qwen3-8B FP8. Files with no such tensor keep their older format version.
+- **Pascal GPUs (GTX 10xx, P100), experimental:** the CUDA engine builds for `sm_60` with `AMAF_PTX_ARCH=60` and a
+  CUDA 12 toolkit, and the `amafloat-torch` wheels target `sm_60`. Not run on a Pascal GPU yet
+  ([docs](docs/older-gpus.md)).
+- ComfyUI nodes 0.3.0: the **AmaFloat LoRA** node and compressed `int8_tensorwise` models. Needs `amafloat-torch` 0.3.0.
+- ComfyUI nodes 0.2.4: much less RAM with `amafloat-torch` 0.2.1, now installed from PyPI. `host_streaming` follows
+  ComfyUI's `--disable-pinned-memory`.
+- ComfyUI nodes 0.2.3: a new prompt no longer fails with *VRAM grow failed* when the text encoder does not fit
+  beside the compressed model. The weights move to RAM after sampling when another model needs the space.
+- ComfyUI nodes 0.2.2: `budget_mb` = 0 typed in the interface stays 0 (it became -1, all free VRAM); *Save Compressed
+  Model* writes to `models/diffusion_models` instead of `models/unet`.
+
+### 🎨 `amafloat-torch` 0.3.0 — Several LoRAs and int8 models
+- **Several LoRAs on a compressed diffusion model:** `amafloat.load_lora` / `set_loras` / `unload_lora` in Python and the
+  **AmaFloat LoRA** node in ComfyUI. LoRAs are stored compressed without loss (BF16 ones at 71-78 % of their size), an
+  inactive one takes no VRAM, and plain LoRAs run beside the layers instead of being merged on every decode. DoRA, LoHa,
+  LoKr and weight differences are supported. On SANA 600M at 1024 px (RTX 3050), one rank 32 LoRA adds 7 % to a step
+  and three add 10 %
+  ([docs](https://github.com/AmaLS367/AmaFloat/blob/master/docs/diffusion.md#lora)).
+- **int8 weights stay compressed in VRAM:** layers in ComfyUI's `int8_tensorwise` format are Huffman-coded and decoded
+  one at a time, bit-identical. On MiniMax H3 layers they take 89.0 % of their int8 size.
+
+### 🎨 `amafloat-torch` 0.2.1 — Much less RAM in ComfyUI
+- **Compressed weights are no longer copied into pinned memory**, where PyTorch rounded every block up to a power of
+  two and never gave it back. Weights loaded from a file with `offloaded=True`, as the ComfyUI loader does, stay
+  mapped, so the OS can reclaim their memory. Thanks to the Reddit user who found it.
+- **`host_streaming`** still pins its weights, now in one buffer of the exact size. `pin_memory=False` turns that off.
+- `save` replaces the target file only once the new one is complete.
+- Reads `.amaf` v6 files.
+- **Pascal GPUs (GTX 10xx), experimental:** the wheels target `sm_60`. Not run on a Pascal GPU yet.
+
+## [0.2.0] - 2026-12-24
+
+### ✨ Also in this release
+- **Several GPUs:** `--gpus 0,1` splits a model's layers across CUDA devices, for models larger than one card.
+- **DFlash 2 drafts:** `--dflash <dir>` (`amafloat-run`, `amafloat-serve`; CUDA and Vulkan) speeds up greedy decoding with
+  a draft model, output unchanged. Speculative verify now runs on Vulkan too.
+- **Model variants:** `amafloat compress --base` stores a fine-tune as a delta against its base model, and `--variant`
+  serves both with shared tensors.
+
+### 🎨 `amafloat-torch` 0.2.0 — PyTorch, diffusers and ComfyUI
+- **Install:** prebuilt wheels for Windows and Linux (NVIDIA driver 550+) and a one-command ComfyUI installer
+  (`comfyui/install.py`), also for updates. No Rust or CUDA toolkit needed.
+- **Models larger than VRAM:** compressed weights can stay in pinned host RAM and be streamed to the GPU
+  (`host_streaming`, automatic when the compressed model does not fit) (#31).
+- **LoRA in ComfyUI:** ordinary LoRA patches work on compressed weights, streamed or resident (#30).
+- **`.amaf` files in ComfyUI:** the loader node reads files made by `amafloat compress` directly.
+- **More weight formats:** FP16, and F32 weights that hold BF16 or FP16 values.
+- **Hidden quantization:** BF16 weights that came from a quantized model (int, FP8, FP4) are detected and kept
+  as packed 2/4/8-bit codes, still bit-exact.
+- **Less VRAM:** tied weights are stored once, scratch buffers are sized to the model, and the largest weights
+  stay decoded when streaming them would cost more than it saves.
+
+### 💬 Terminal chat in `amafloat run`
+- A new interface: header with the model and GPU, an input field with history and multi-line editing, `/` command
+  hints, answers with formatted markdown, tables and highlighted code while they stream, token count and speed.
+  `Esc` stops an answer. The conversation stays in the terminal's scrollback; piped use is unchanged.
+- Model downloads show a progress bar with speed and time left.
 
 ### 🚦 2026-12-22 — Concurrent requests in `amafloat-serve` (`--parallel`)
 - `amafloat-serve --parallel <1-4>`: requests are generated together, one token each per step, instead of
@@ -93,6 +194,8 @@ Benchmark numbers come from the commits that introduced them; current results li
   `LB = 12` saves another > 2 %; supported by the CUDA, Vulkan, Metal and CPU decoders. Costs 0.6–1.3 pp of size.
 - RTX 3050, Qwen3.5-0.8B `--no-mega --hz`: FP8 111 → 127 tok/s, INT8 109 → 125 tok/s (plain 8-bit: 173 / 170);
   kernel x0.53–0.60 → x0.67–0.79 of plain 8-bit on CUDA, x0.45 → x0.58–0.62 on Vulkan. Bit-exact everywhere.
+
+## [0.1.0] - 2026-12-17
 
 ### 🎯 2026-12-17 — MTP drafts for speculative decoding (Qwen3.5)
 - `--mtp` (`amafloat-run`, `amafloat-serve`; CUDA megakernel, BF16 and `--hz`, not `--kvz`): loads Qwen3.5's

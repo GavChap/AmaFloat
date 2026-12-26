@@ -4,14 +4,25 @@ The [amafloat package on PyPI](https://pypi.org/project/amafloat/) installs thre
 
 ## Install and chat
 
-The 0.1.0 wheels support **Windows x64** and **Linux x86-64 with glibc 2.39 or newer**. Inference uses Vulkan. Install a compatible GPU driver and make sure `curl` is on your PATH for downloads. You do not need a Rust compiler or the CUDA toolkit.
+The 0.3.0 wheels support **Windows x64** and **Linux x86-64 with glibc 2.39 or newer**. Inference uses Vulkan. Install a compatible GPU driver and make sure `curl` is on your PATH for downloads. You do not need a Rust compiler or the CUDA toolkit.
 
 ```bash
 pip install amafloat
 amafloat run HuggingFaceTB/SmolLM2-135M-Instruct
 ```
 
-Wait for `>>>`, type a message and press Enter. The answer streams into the terminal. The model stays loaded between turns. Use `/clear` to forget the conversation or `/exit` to unload the model and quit. Chat history lasts for the session. Downloaded weights stay on disk.
+Type a message and press Enter. The answer streams in with its headings, lists, tables and code formatted, followed by its token count and speed. The model stays loaded between turns. Chat history lasts for the session. Downloaded weights stay on disk.
+
+| Key or command | Action |
+| --- | --- |
+| `Alt+Enter`, `Ctrl+J`, or `\` then `Enter` | New line |
+| `Up` / `Down` | Earlier messages |
+| `Esc` | Stop the answer and keep what was written |
+| `Ctrl+C` | Stop the answer or clear the input, twice to quit |
+| `/clear` | Start a new conversation |
+| `/help`, `/exit` | Show all keys, unload the model and quit |
+
+With piped input or output, `run` prints plain text without the interface. Set `NO_COLOR=1` to turn colors off.
 
 **Without Python**, download the ZIP for your platform from [GitHub Releases](https://github.com/AmaLS367/AmaFloat/releases/latest). Extract all three executables into the same folder. From that folder, use `./amafloat` on Linux or `.\amafloat.exe` in Windows PowerShell in place of `amafloat` below.
 
@@ -29,7 +40,7 @@ The shortcuts printed by `amafloat models` are optional. You can use a compatibl
 
 Use a directory for sharded checkpoints. A local directory needs `config.json`, `tokenizer.json` and the weights. A single `.amaf` or `.safetensors` file needs the same configuration and tokenizer beside it. Keep `tokenizer_config.json`, `chat_template.jinja` and `generation_config.json` when the model provides them.
 
-The engine supports configurations from the Llama, Mistral, Qwen2/2.5, Qwen3, Qwen3.5, Qwen4 MoE, LFM3, Gemma 4, Nanbeige and Phi-3 families, among others. See the [architecture dispatch](../crates/amafloat-engine/src/lib.rs) and [model types](../crates/amafloat-engine/src/llama.rs). Choose an instruction-tuned model for chat. The CLI needs full BF16 or AmaFloat weights. GGUF files, pre-quantized checkpoints and adapter-only repositories cannot be used directly.
+The engine supports configurations from the Llama, Mistral, Qwen2/2.5, Qwen3, Qwen3.5, SenseNova-Loop, Dory 2.0 (CUDA only), Qwen4 MoE, LFM3, Gemma 4, Nanbeige and Phi-3 families, among others. See the [architecture dispatch](../crates/amafloat-engine/src/lib.rs) and [model types](../crates/amafloat-engine/src/llama.rs). Choose an instruction-tuned model for chat. The CLI needs full BF16 or AmaFloat weights. GGUF files, pre-quantized checkpoints and adapter-only repositories cannot be used directly.
 
 ## Downloads and offline use
 
@@ -67,7 +78,7 @@ Stages execute in order for each token. This increases model capacity and can ad
 The CUDA pipeline supports BF16 and `--hz` weights with optional `--kvz` for Llama-like models, Qwen3.5, LFM3, Muse, Gemma 4 and Qwen4 MoE.
 
 - For Gemma 4, shared KV rows cross GPU boundaries as needed. With `--kvz`, the automatic split keeps the shared layers and their KV sources on the last GPU. A manual split must do the same.
-- For looped models such as Nanbeige, count each physical layer once in `--gpu-layers`. Each pass reuses the weights and has its own KV state.
+- For looped models such as Nanbeige and SenseNova-Loop, count each physical layer once in `--gpu-layers`. Each pass reuses the weights and has its own KV state. Dory 2.0 runs on one GPU only.
 - For Qwen4 MoE, `--expert-vram` and `--reserve` apply per GPU. Each stage manages its own experts and cache.
 
 Use `--spec` with the engine binaries for speculative decoding with prompt lookup. For example,
@@ -76,7 +87,7 @@ Use `--spec` with the engine binaries for speculative decoding with prompt looku
 target/release/amafloat-run --model /path/to/model --gpus 0,1 --hz --spec
 ```
 
-Qwen3.5 models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models, plus Muse Glimmer and Qwen4 (one GPU), can use `--dflash /path/to/draft` (CUDA or `--backend vulkan`; not Metal). Both draft methods use the first GPU and require `--kvz` to be off. Looped models and MTP process prompts token by token on multiple GPUs.
+Qwen3.5 and SenseNova-Loop models with MTP weights can use `--mtp`. Compatible pre-norm Llama-like models, plus Muse Glimmer and Qwen4 (one GPU), can use `--dflash /path/to/draft` (CUDA or `--backend vulkan`; not Metal). Both draft methods use the first GPU and require `--kvz` to be off. Looped models and MTP process prompts token by token on multiple GPUs.
 
 Multi-GPU execution excludes 8-bit weights, per-op profiling and `--no-mega`.
 
@@ -88,6 +99,38 @@ AMAF_PREFILL=0 cargo test --release -p amafloat-engine --lib split_ -- \
 ```
 
 For Qwen4 MoE, set `AMAF_TEST_MODEL` to the absolute path of a small BF16 checkpoint and run `cargo test --release -p amafloat-engine --lib split_qwen4 -- --ignored --nocapture` with `AMAF_PREFILL=0`. The reference model must fit on one GPU with expert offload.
+
+## Models larger than VRAM
+
+`--offload` keeps the last layers of a dense model in host RAM. It needs a CUDA build, like `--gpus`.
+
+```bash
+target/release/amafloat run ./models/my-model --offload
+target/release/amafloat run ./models/my-model --offload 12 --offload-mode cpu
+```
+
+Without a number, the engine measures free VRAM while it loads and offloads the layers that do not fit. With a number, it offloads that many. KV caches, norms, the embedding and the output head stay in VRAM. The flags also work with `serve`, `benchmark`, `amafloat-run` and `amafloat-serve`.
+
+| `--offload-mode` | Who computes with the offloaded layers | Host RAM | Output |
+| --- | --- | --- | --- |
+| `pcie` (default) | The GPU, reading the weights over PCIe | Compressed with `--hz` | Bit-identical to the model in VRAM |
+| `cpu` | The CPU, on BF16 weights | Full BF16 size | Same weights, sums in another order |
+| `cpu-hz` | The CPU, on Huffman-coded weights | About 70 % of BF16 | Same weights, sums in another order |
+
+Measured on an RTX 3050 Laptop (PCIe 4.0 x8) with an i5-11400H and dual-channel DDR4-3200:
+
+| Model | In VRAM | `pcie` | `cpu` | `cpu-hz` |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B `--hz`, all 28 layers offloaded | 142 tok/s | 17.2 tok/s | 29–32 tok/s | 9.0 tok/s |
+| LFM3-1.7B BF16, `--ctx 4096`, layers chosen by `--offload` | not measured | 20.0 tok/s | 32.6 tok/s | not measured |
+
+Speed depends on the bytes read per token. `pcie` is limited by the PCIe link, `cpu` by the RAM bandwidth. `cpu-hz` takes as much RAM as `pcie --hz` and was slower here, so it is only worth trying on a slow PCIe link with a fast CPU. Close other CPU-heavy programs for `cpu` and `cpu-hz`.
+
+- Batched prompts always run on the GPU. Each offloaded matrix is copied to VRAM once per chunk.
+- The prompt chunk length follows the weight format and free VRAM, and can change the last bits of the logits. Set `AMAF_PREFILL_T` to the same value in both runs for a bitwise comparison.
+- `--spec`, `--mtp`, `--dflash` and `--parallel` need `pcie`. They read the offloaded weights once for several tokens.
+- Loading stops with an error if the offloaded layers would leave less than 1 GiB of host RAM free (Linux).
+- Not available with `--gpus`, `--variant`, 8-bit weights, SenseNova-Loop or Dory 2.0. Qwen4 MoE offloads its experts instead (`--expert-vram`, `--expert-cache`).
 
 ## Start a local API server
 
@@ -125,7 +168,7 @@ For a local directory containing only original safetensors, omit `--weights`. Se
 | `amafloat serve owner/model` | Serve the model on the local API. |
 | `amafloat benchmark owner/model` | Measure compressed GPU generation speed over 128 output tokens. |
 
-If you omit the model from `run`, `serve` or `benchmark`, version 0.1.0 uses `qwen3:0.6b`. Run `amafloat help` or `amafloat run --help` for usage.
+If you omit the model from `run`, `serve` or `benchmark`, version 0.3.0 uses `qwen3:0.6b`. Run `amafloat help` or `amafloat run --help` for usage.
 
 - **No matching distribution.** Check your OS and CPU architecture. On Linux, use `ldd --version` to check glibc. The [source builds](#source-builds) are an alternative for other environments.
 - **GPU check failed.** Run `amafloat doctor` and check your Vulkan driver. The PyPI wheels use Vulkan even on NVIDIA GPUs. The `--backend` flag can only select a backend compiled into the installed engine.
@@ -155,6 +198,59 @@ amafloat verify derived.safetensors derived.amaf --base base.safetensors
 amafloat decompress derived.amaf restored.safetensors --base base.safetensors
 ```
 
+## Pattern scan
+
+`row_formula` (not from AmaBits) looks for rows or columns of a matrix that are a short weighted
+sum of others, such as the same dimension in the two query heads of a GQA group. The saving is
+measured on positions the formula was not fitted on, minus its coefficients; no codec exists yet,
+so it is `potential`. It makes a scan of a 0.6B model take about three minutes.
+
+`head_pair` checks the structure directly: in grouped-query attention, heads `2i` and `2i+1` keep
+like rows of `q_proj` and columns of `o_proj`, so only a scale per row is stored and no index.
+
+`prev_layer` predicts each tensor from the same tensor one layer down (`a · previous + b`) and
+counts only what that saves beyond predicting by the mean: LayerNorm weights follow each other.
+
+`neuron_link` matches the MLP matrices neuron by neuron (row `i` of `gate_proj` and `up_proj`,
+column `i` of `down_proj`) and predicts each vector from the ones decoded before it.
+
+Identical tensors are stored once by `compress`. An `lm_head` equal to the token embedding is
+reported by `scan` as `disk`: the runtime already loads one copy, so it saves no VRAM and is left
+out of every VRAM figure.
+
+```bash
+amafloat scan model.gguf                  # or .amaf, .safetensors, or a directory of shards
+amafloat scan a.gguf b/ --json scan.json  # several models, JSON report
+```
+
+```bash
+cargo run --release -p amafloat-cli --features cuda -- scan model.gguf --gpu
+```
+
+On float tensors (safetensors and GGUF), quantized GGUF tensors and the stored sections of `.amaf`
+tensors the scan also runs AmaBits' detectors, and compares tensors with each other (duplicates,
+correlated pairs, alike row bands). Ids and byte counts match AmaBits' deep scan. Their findings
+have status `potential`: structure with an estimated saving and no codec yet, listed apart and
+never added to the VRAM total.
+
+Three codecs, all lossless and counted in VRAM bytes:
+
+- `shared_dict`: F32 tensors of the same role across layers that share a small set of values.
+- `block_huffman`: GGUF TQ1_0, Q2_K and Q3_K blocks, Huffman-coded in independent streams of
+  16 blocks, with tables shared by the type. The count includes one 8 MiB decode window per
+  model: it assumes the runtime decodes large tensors a window at a time.
+- `lo_given_hi`: the low bytes of `.amaf` BF16 tensors (stored raw there), top 5 bits
+  Huffman-coded with a table per high byte, decoded in the same pass as the high bytes.
+
+F32 tensors that only hold BF16 or FP16 values are left out of `shared_dict`: AmaFloat
+already stores them as 16-bit weights.
+
+`encoded` means every tensor was coded and decoded bit for bit on the CPU. With `--gpu`
+(build with `--features cuda`) every tensor is also decoded on the GPU and compared, the
+kernels are timed, and a finding becomes `measured` when the driver's free-memory counter
+shows at least 90% of the computed saving on a sample of up to 1 GiB. No runtime uses these
+codecs for inference yet. Other dtypes are skipped.
+
 ## Source builds
 
 For a Vulkan build, install Rust and `glslc`, then run these commands from the repository root.
@@ -164,7 +260,7 @@ cargo build --release -p amafloat-cli -p amafloat-engine --no-default-features -
 target/release/amafloat doctor
 ```
 
-For the CUDA megakernel, install the CUDA toolkit and a driver that supports its version. See [CUDA build instructions](serving.md#2-build), including Windows setup. Build the CLI and engine with their default features.
+For the CUDA megakernel, install the CUDA toolkit and a driver that supports its version. See [CUDA build instructions](serving.md#2-build), including Windows setup and the separate build for [GTX 10xx / P100](older-gpus.md). Build the CLI and engine with their default features.
 
 ```bash
 cargo build --release -p amafloat-cli -p amafloat-engine

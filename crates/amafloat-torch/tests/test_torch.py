@@ -1,6 +1,7 @@
 """Bit-exactness of amafloat.compress / save / load against the BF16 module (needs CUDA)."""
 import copy
 import functools
+import gc
 import os
 import shutil
 import subprocess
@@ -364,6 +365,88 @@ def test_host_streaming():
         assert torch.equal(a, b)
 
 
+def test_offload_does_not_pin(tmp_path):
+    """Weights from a file return to its mapping, others to ordinary memory; saving over the
+    mapped file is safe."""
+    ref = model(3).cuda()
+    x = torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, offloaded=True)
+    cm.onload()
+    cm.offload()
+    assert not any(e.blob.is_pinned() for e in cm.entries)
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.load(m, path, offloaded=True)
+    ptrs = [e.blob.data_ptr() for e in cm.entries]
+    m.cuda()
+    for budget in [0, 10**9]:
+        cm.onload()
+        cm.set_budget(budget)
+        for a, b in zip(want, run(m, x)):
+            assert torch.equal(a, b)
+        cm.offload()
+        assert [e.blob.data_ptr() for e in cm.entries] == ptrs
+        assert not any(e.blob.is_pinned() for e in cm.entries)
+    amafloat.save(m, path)
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+    cm.onload()
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/smaps"), reason="needs /proc")
+@pytest.mark.parametrize("streaming", [False, True])
+def test_file_mapping_stays_clean(tmp_path, streaming):
+    """Uploading mapped weights must not turn their pages into private copies."""
+    path = tmp_path / "m.amaf.safetensors"
+    m = model(3)
+    amafloat.compress(m, min_numel=1024)
+    amafloat.save(m, path)
+    m = model(3)
+    cm = amafloat.load(m, path, offloaded=not streaming, host_streaming=streaming, pin_memory=False, pin_large=False)
+    m.cuda()
+    cm.onload()
+    run(m, torch.randn(2, 4, 16, 16, device="cuda", dtype=torch.bfloat16))
+    ours, dirty = False, []
+    with open("/proc/self/smaps") as f:
+        for line in f:
+            if "-" in line.split()[0]:
+                ours = str(path) in line
+            elif ours and line.startswith("Anonymous:"):
+                dirty.append(int(line.split()[1]))
+    assert dirty and sum(dirty) == 0
+
+
+@pytest.mark.parametrize("pin", [True, False])
+def test_host_streaming_pins_one_buffer(tmp_path, pin):
+    ref = quantized_model().cuda()
+    x = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
+    want = run(ref, x)
+    m = copy.deepcopy(ref).cpu()
+    amafloat.compress(m, min_numel=1024)
+    path = tmp_path / "m.amaf.safetensors"
+    amafloat.save(m, path)
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.load(m, path, host_streaming=True, pin_memory=pin)
+    m.cuda()
+    assert all(e.blob.is_pinned() == pin for e in cm.entries)
+    assert len({e.blob.untyped_storage().data_ptr() for e in cm.entries}) == 1 or not pin
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+    amafloat.save(m, path)
+    blob = cm.entries[0].blob
+    cm.remove()
+    for a, b in zip(want, run(m, x)):
+        assert torch.equal(a, b)
+    del cm, m
+    gc.collect()
+    assert not blob.is_pinned()  # unregistered with the model
+
+
 def test_host_streaming_and_weight_patches():
     ref = quantized_model().cuda()
     x = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
@@ -495,3 +578,75 @@ def test_compress_from_amaf(tmp_path):
     cm.onload()
     for a, b in zip(want, run(m, x)):
         assert torch.equal(a, b)
+
+
+class Int8Linear(nn.Module):
+    """A quantized layer: int8 codes times a scale per row."""
+
+    def __init__(self, k, n, seed):
+        super().__init__()
+        g = torch.Generator().manual_seed(seed)
+        w = torch.randn(n, k, generator=g)
+        s = w.abs().amax(1, keepdim=True) / 127
+        self.weight = nn.Parameter((w / s).round().to(torch.int8), requires_grad=False)
+        self.register_buffer("scale", s)
+
+    def forward(self, x):
+        return x @ (self.weight.float() * self.scale).T
+
+
+def int8_model():
+    m = nn.Sequential(Int8Linear(256, 700, 1), nn.Linear(700, 512), Int8Linear(512, 333, 2), Int8Linear(333, 256, 3))
+    with torch.no_grad():
+        m[1].weight.normal_(0, 0.02)
+    m[1].weight.data = m[1].weight.data.to(torch.bfloat16).float()
+    return m
+
+
+def test_int8_codes(tmp_path):
+    """int8 weights beside a float one: streamed, resident, host-streamed, saved and loaded."""
+    ref = int8_model().cuda()
+    x = torch.randn(3, 256, device="cuda")
+    want = run(ref, x)
+    for kw in [dict(), dict(unit_elems=1 << 16), dict(prefetch=False), dict(host_streaming=True), dict(gps=1)]:
+        m = copy.deepcopy(ref).cpu()
+        cm = amafloat.compress(m, min_numel=1024, pin_large=False, dtypes=(torch.int8, torch.float32), **kw)
+        m.cuda()
+        st = cm.stats()
+        assert st["sources"] == {"i8": 3, "f32_bf16": 1}, st
+        for budget in [0, 10**9, 0]:
+            cm.set_budget(budget)
+            for a, b in zip(want, run(m, x)):
+                assert torch.equal(a, b), (kw, budget)
+        cm.offload()
+        cm.onload()
+        for a, b in zip(want, run(m, x)):
+            assert torch.equal(a, b), kw
+    path = tmp_path / "i8.amaf.safetensors"
+    amafloat.save(m, path)
+    m2 = int8_model()
+    amafloat.load(m2, path)
+    m2.cuda()
+    for a, b in zip(want, run(m2, x)):
+        assert torch.equal(a, b)
+    m2._amafloat.remove()
+    for k, a in ref.state_dict().items():
+        assert m2.state_dict()[k].dtype == a.dtype and torch.equal(a, m2.state_dict()[k]), k
+
+
+def test_wrap_and_activate():
+    """`set_wrap` changes what the module sees; `activate` decodes without a module call."""
+    ref = int8_model().cuda()
+    m = copy.deepcopy(ref).cpu()
+    cm = amafloat.compress(m, min_numel=1024, pin_large=False, dtypes=(torch.int8,), unit_elems=1 << 16)
+    m.cuda()
+    x = torch.randn(3, 256, device="cuda")
+    want = run(ref, x, reps=1)[0]
+    seen = []
+    cm.set_wrap("2", lambda w: seen.append(w.device.type) or w.view(w.shape))
+    assert torch.equal(run(m, x, reps=1)[0], want) and seen
+    for name in ("2", "0", "3", "2"):
+        cm.activate(name)
+        assert torch.equal(m.get_submodule(name).weight, ref.get_submodule(name).weight), name
+    cm.offload()
+    assert seen[-1] == "meta"

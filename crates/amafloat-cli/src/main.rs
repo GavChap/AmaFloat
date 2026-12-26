@@ -15,6 +15,8 @@ mod catalog;
 mod hub;
 mod info;
 mod launch;
+mod progress;
+mod scan;
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +53,18 @@ enum Cmd {
         /// Print one row per tensor.
         #[arg(long)]
         per_tensor: bool,
+    },
+    /// Find patterns in model weights and count the VRAM bytes they would save.
+    Scan {
+        /// .gguf or .safetensors files, or directories of shards (one model each).
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Write the report as JSON.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Decode every finding on the GPU: check it, time it, measure VRAM (build with `--features cuda`).
+        #[arg(long)]
+        gpu: bool,
     },
     /// .safetensors -> .amaf (a directory maps to a directory).
     Compress {
@@ -126,6 +140,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Analyze { path, per_tensor } => analyze(&path, per_tensor),
+        Cmd::Scan { paths, json, gpu } => scan::run(&paths, json.as_deref(), gpu),
         Cmd::Compress { input, output, block_size, base, force } => {
             ensure!(block_size > 0, "--block-size must be > 0");
             let base = open_base(base.as_deref(), &input)?;

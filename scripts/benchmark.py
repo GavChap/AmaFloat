@@ -381,6 +381,14 @@ def gpu_info() -> dict | None:
     }
 
 
+def needs_pascal_build(gpu: dict | None) -> bool:
+    """GTX 10xx / P100: the default CUDA build does not run there (docs/older-gpus.md)."""
+    try:
+        return bool(gpu) and float(gpu["compute_cap"]) < 7 and "AMAF_PTX_ARCH" not in os.environ
+    except (TypeError, ValueError):
+        return False
+
+
 def other_gpus() -> list[str]:
     """Display adapters from lspci (Linux) when nvidia-smi sees none."""
     if shutil.which("nvidia-smi") and out_of(["nvidia-smi", "-L"]):
@@ -1079,15 +1087,18 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
     who = (f"{by} in {source}" if by else source) if issue else "maintainer (*ref*, not a development machine)"
 
     g, c, k = s.get("gpu") or s.get("vulkan", {}), s.get("cpu", {}), s.get("codec", {})
-    if g and "error" not in g and "bf16" in g.get("variants", {}) and "hz" in g.get("variants", {}):
-        bf, hz = g["variants"]["bf16"], g["variants"]["hz"]
+    v = {} if "error" in g else g.get("variants", {})
+    both = "tok_s" in v.get("bf16", {}) and "tok_s" in v.get("hz", {})
+    hz_only = bool(v.get("bf16", {}).get("oom")) and "tok_s" in v.get("hz", {})  # BF16 does not fit, --hz does
+    if both or hz_only:
+        bf, hz = v["bf16"], v["hz"]
         gpu_tag = gpu["name"].replace("NVIDIA GeForce ", "").replace(" Laptop GPU", "M") if gpu else _short_gpu(g.get("device", "Vulkan"))
         if gpu and gpu.get("vram_mib"):
             gpu_tag = f"{gpu_tag} {round(gpu['vram_mib'] / 1024)}G"
         spd = _pct(g["speedup_pct"]).replace(" %", "%") if "speedup_pct" in g else "—"
         vram_d = _vram_delta(g) or "—"
         logits = _cell(hz.get("logits_vs_bf16", "—"))
-        row = f"| {_cell(gpu_tag)} | {_cell(model)} | {bf['tok_s']['mean']:.1f} | **{hz['tok_s']['mean']:.1f}** | {spd} | {vram_d} | {logits} | {run_link} |"
+        row = f"| {_cell(gpu_tag)} | {_cell(model)} | {f"{bf['tok_s']['mean']:.1f}" if both else 'OOM'} | **{hz['tok_s']['mean']:.1f}** | {spd} | {vram_d} | {logits} | {run_link} |"
     elif c and "error" not in c:
         codec = "failed" if "error" in k else (f"{k['compress_gbps']} / {k['verify_gbps']} GB/s" if k else "—")
         row = (f"| {_cell(cpu)} ({sysi['logical_cpus']}T) | {_cell(model)} | {c['bf16_pass_ms']:.1f} ms ({c['bf16_gbps']} GB/s) | "
@@ -1096,8 +1107,10 @@ def doc_section(res: dict, number: int, issue: int | None = None, by: str | None
         row = f"| {_cell(gpu['name'] if gpu else cpu)} | {_cell(model)} | failed / partial | — | — | — | — | {run_link} |"
 
     summary_parts = [f"<b>#{number} · {_cell(model)}</b>"]
-    if g and "error" not in g and "bf16" in g.get("variants", {}) and "hz" in g.get("variants", {}):
-        bf, hz = g["variants"]["bf16"], g["variants"]["hz"]
+    if hz_only:
+        summary_parts.append(f"— BF16 out of memory, <code>--hz</code> <b>{v['hz']['tok_s']['mean']:.1f} tok/s</b>")
+    elif both:
+        bf, hz = v["bf16"], v["hz"]
         spd = _pct(g["speedup_pct"]).replace(" %", "%") if "speedup_pct" in g else ""
         vram_d = _vram_delta(g)
         summary_parts.append(f"— {bf['tok_s']['mean']:.1f} → <b>{hz['tok_s']['mean']:.1f} tok/s</b>"
@@ -1271,7 +1284,7 @@ def main() -> None:
 
     sysi = system_info()
     if a.suite == "auto":
-        suites = {"codec", "cpu"} | ({"gpu"} if sysi["gpu"] else {"vulkan"} if sysi["vulkan_driver"] else set())
+        suites = {"codec", "cpu"} | ({"gpu"} if sysi["gpu"] and not needs_pascal_build(sysi["gpu"]) else {"vulkan"} if sysi["vulkan_driver"] else set())
     else:
         suites = set(a.suite.split(","))
     if bad := suites - {"codec", "cpu", "gpu", "vulkan"}:
@@ -1287,6 +1300,9 @@ def main() -> None:
     log(f"CPU {sysi['cpu']} · GPU {gname} · suites {', '.join(sorted(suites))}")
     if not sysi["gpu"] and a.suite == "auto":
         log("gpu suite skipped: needs an NVIDIA GPU sm_75+ (Turing or newer) with the NVIDIA driver"
+            + ("; running the vulkan suite instead" if "vulkan" in suites else ""))
+    if a.suite == "auto" and needs_pascal_build(sysi["gpu"]):
+        log("gpu suite skipped: this GPU needs a Pascal build (AMAF_PTX_ARCH=60 and CUDA 12, docs/older-gpus.md)"
             + ("; running the vulkan suite instead" if "vulkan" in suites else ""))
     if egpu and egpu.get("backend") == "cuda" and egpu.get("laptop") and a.cool_to is None and (suites & {"gpu"}):
         log("tip: laptop NVIDIA GPU detected; consider `--cool-to 55` to avoid thermal throttling across rounds")

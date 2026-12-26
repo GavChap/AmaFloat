@@ -29,7 +29,7 @@ the `openai`, `ollama` and `anthropic` Python packages, `curl`, and others.
 
 **For source builds** (required for the CUDA megakernel, `--spec` / `--mtp`, or Metal on macOS):
 
-- **CUDA (NVIDIA):** Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...), CUDA toolkit (12.x or 13.x) with a matching driver (`nvidia-smi`), Linux or Windows.
+- **CUDA (NVIDIA):** Turing or newer (`sm_75+`: T4, RTX 20xx–50xx, A10, A100, L4, H100, ...), CUDA toolkit (12.x or 13.x) with a matching driver (`nvidia-smi`), Linux or Windows. GTX 10xx and P100: see [Older NVIDIA GPUs](older-gpus.md).
 - **Vulkan (AMD / Intel / NVIDIA):** Vulkan 1.2 driver and `glslc` (shaderc / Vulkan SDK).
 - **Metal (Apple Silicon):** macOS with Metal 3, `glslc`, and `spirv-cross` (`brew install shaderc spirv-cross`; not yet run on Apple hardware).
 - **CPU / Mock only:** no GPU toolkit required (`--no-default-features`).
@@ -57,6 +57,8 @@ This builds three binaries in `target/release/`:
 | `amafloat-serve` | The server (OpenAI, Ollama and Anthropic APIs) |
 
 The CUDA toolkit is auto-detected from `CUDA_ROOT`, `CUDA_PATH`, `CUDA_HOME`, `PATH`, or standard paths (`.cargo/config.toml` only sets `CUDA_COMPUTE_CAP` and `CUDARC_CUDA_VERSION`). On Windows with CUDA 13+, build from a Visual Studio x64 Native Tools prompt (`vcvars64.bat`) with `NVCC_APPEND_FLAGS="-Xcompiler /Zc:preprocessor"` (needed by `candle-kernels`), and add `<CUDA>\bin\x64` to `PATH` if running the compiled `.exe` directly outside `cargo run`.
+
+**GTX 10xx or P100?** They need their own build with CUDA 12: see [Older NVIDIA GPUs](older-gpus.md).
 
 The first build takes a while, mostly to compile candle's CUDA kernels. On a 2-core
 machine it takes about 25 minutes.
@@ -86,6 +88,8 @@ hf download AmaLS367/Qwen3.5-0.8B-AmaFloat --local-dir models/Qwen3.5-0.8B-AmaFl
 - `AmaLS367/Qwen2.5-7B-Instruct-AmaFloat`
 - `AmaLS367/Qwen3-8B-AmaFloat`
 - `AmaLS367/Qwen3.5-9B-AmaFloat`
+- `AmaLS367/SenseNova-Loop-9B-AmaFloat` (needs AmaFloat 0.3.0)
+- `AmaLS367/NVIDIA-Nemotron-Labs-Dory2.0-4B-AmaFloat` (needs AmaFloat 0.3.0 built from source with CUDA)
 - `AmaLS367/Qwen4-35B-A3B-AmaFloat` (MoE, 76 GB: experts that do not fit in VRAM run from host RAM)
 
 With `--hz` the weights take about 2/3 of their BF16 size, roughly 1.35 GB of VRAM per
@@ -167,6 +171,9 @@ prefill and decode speed.
 | `--reasoning-format <fmt>` | `deepseek` | `deepseek`: thinking goes to `reasoning_content`; `none`: it stays in `content` |
 | `--cache-slots <n>` | 8 | Earlier conversations kept in host RAM ([Conversation cache](#conversation-cache)); 0 turns it off |
 | `--cache-ram <MiB>` | 4096 | Host RAM for those conversations |
+| `--cachez` | off | Compress them without loss to about ⅔ of the RAM ([Conversation cache](#conversation-cache)) |
+| `--offload [N]` | off | Dense models, CUDA: the last N layers in host RAM; without a number, as many as do not fit in VRAM ([details](cli.md#models-larger-than-vram)) |
+| `--offload-mode <mode>` | `pcie` | `pcie`: the GPU reads them over PCIe; `cpu` / `cpu-hz`: the CPU computes on BF16 / compressed weights |
 | `--expert-vram <MiB>` | free VRAM | Qwen4 only: VRAM for the routed experts; the rest stay in host RAM |
 | `--expert-cache` | off | Qwen4 only: every expert in host RAM, the expert VRAM caches the most used ones (×2.6 decode at a 24 GB budget, more host RAM) |
 | `--reserve <MiB>` | 1024 | Qwen4 only: VRAM to leave free when placing the experts |
@@ -631,7 +638,7 @@ msg = client.messages.create(model="x", max_tokens=512,
   steps: a long prompt slows the other requests down but does not stop them. A request that
   is alone runs at full speed, with `--spec` too. The price is VRAM: `n` KV caches of `--ctx`
   tokens each (plus the DeltaNet and convolution states of Qwen3.5 and LFM3). CUDA megakernel
-  on one GPU, or `--backend vulkan`: every model but Qwen4; not with `--kvz`, `--mtp`,
+  on one GPU, or `--backend vulkan`: every model but Qwen4 and Dory 2.0; not with `--kvz`, `--mtp`,
   `--dflash` or `--gpus`. It also works on Metal, but without a gain there yet: its kernels
   read the weights once per request.
 
@@ -670,10 +677,18 @@ msg = client.messages.create(model="x", max_tokens=512,
   model state (the KV rows in use, plus DeltaNet and convolution states) to host RAM, up to
   `--cache-slots` conversations and `--cache-ram` MiB, the least recently used dropped
   first. Coming back to a conversation copies its state back instead of processing it
-  again. For Qwen3.5 and LFM3, whose state cannot go back, the server also saves the state
+  again. For Qwen3.5, Qwen4, LFM3 and Dory 2.0, whose state cannot go back, the server also saves the state
   at the end of each conversation before the assistant's turn: the next turn, a
   regenerated answer and `n` all start from there, although Qwen3.5's template rewrites
-  earlier assistant turns. Not with Qwen4 or `--kvz`.
+  earlier assistant turns. Works with `--kvz` and, for Qwen4, with `--expert-cache`,
+  `--kv-host` and `--gpus`.
+- **Compressed conversation cache (`--cachez`).** The saved states take about ⅔ of the RAM, so
+  the same `--cache-ram` holds 1.5 times the conversations, and a restored one continues bit
+  for bit. A background thread compresses them, so saving costs a request nothing more than
+  without `--cachez`; decompression makes a switch 0.02–0.12 s longer for chats of 1k–3k tokens on a
+  6-core laptop. Decoding is up to 3 % slower while it compresses. Up to two states that are not compressed yet
+  come on top of `--cache-ram`. `/metrics` shows the RAM in use as `amafloat_cache_bytes` and what it would be
+  without `--cachez` as `amafloat_cache_raw_bytes`. Numbers: [README](../README.md#cachez).
 - **Prompt speed.** The prompt is processed in batches of up to 512 tokens (1024 with `--hz`)
   as GEMMs, many times faster than decode.
   The last bits of a prompt's results depend on how it is cut into batches: on the free VRAM

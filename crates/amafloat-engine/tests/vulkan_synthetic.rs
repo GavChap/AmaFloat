@@ -103,6 +103,7 @@ fn args(model: &Path, engine: Engine, hz: bool) -> EngineArgs {
         kv_host: false,
         mtp: false,
         dflash: None,
+        offload: Default::default(),
     }
 }
 
@@ -228,6 +229,48 @@ fn nanbeige_looped_2_layers() {
 }
 
 #[test]
+fn sensenova_loop_5_layers() {
+    // 512 embedding rows are too few for the split-K of CUDA's --hz.
+    // SAFETY: only the CUDA engine reads it; no other thread writes the environment.
+    unsafe { std::env::set_var("AMAF_HZ_SPLIT", "0") };
+    let d = sensenova_loop_like();
+    let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+    let (toks, cpu) = greedy(&mut runtime::load(&args(d.path(), Engine::Candle, false)).unwrap().runner, 40);
+    // The error of BF16 arithmetic, against FP32 logits: the GPU's must be like the CPU's.
+    let exact = sensenova_fp32(d.path(), &prompt, &toks);
+    let rms = |l: &[Vec<f32>]| {
+        let e: Vec<f32> = l.iter().flatten().zip(exact.iter().flatten()).map(|(a, b)| (a - b) * (a - b)).collect();
+        (e.iter().sum::<f32>() / e.len() as f32).sqrt()
+    };
+    let want = rms(&cpu);
+    let backends = [have_vulkan().then(backend), cfg!(feature = "cuda").then_some(Backend::Cuda)];
+    for be in backends.into_iter().flatten() {
+        compare_on(be, d.path(), &prompt, &toks, &cpu, 0.6);
+        // (On CUDA the KVZ attention sums DeltaNet models' keys with other last bits.)
+        for kvz in [false, true] {
+            let mut r = runtime::load(&EngineArgs { backend: Some(be), kvz, ..args(d.path(), Engine::Fast, false) }).unwrap().runner;
+            let got = rms(&forced(&mut r, &prompt, &toks));
+            eprintln!("{be:?}, kvz {kvz}: RMS error {got}, CPU {want}");
+            assert!(got < 1.3 * want, "{be:?}, kvz {kvz}: RMS error {got}, CPU {want}");
+        }
+    }
+}
+
+/// FP32 logits of the CPU reference after `prompt` and after each of `toks` but the last.
+fn sensenova_fp32(dir: &Path, prompt: &[u32], toks: &[u32]) -> Vec<Vec<f32>> {
+    use amafloat_engine::qwen35::{Config, Model};
+    use candle_core::{DType, Device, Tensor};
+    let (cfg, tied) = Config::from_file(&dir.join("config.json")).unwrap();
+    // SAFETY: the file is not modified while mapped.
+    let vb = unsafe { candle_nn::VarBuilder::from_mmaped_safetensors(&[dir.join("model.safetensors")], DType::F32, &Device::Cpu).unwrap() };
+    let model = Model::new(cfg, tied, vb).unwrap();
+    let ids: Vec<u32> = prompt.iter().chain(&toks[..toks.len() - 1]).copied().collect();
+    let x = Tensor::new(ids, &Device::Cpu).unwrap().unsqueeze(0).unwrap();
+    let l = model.forward(&x, &mut model.new_cache(), true).unwrap().squeeze(0).unwrap().to_vec2::<f32>().unwrap();
+    l[prompt.len() - 1..].to_vec()
+}
+
+#[test]
 fn phi4_mini_2_layers() {
     let d = phi4_mini();
     check(d.path(), 40, 0.5);
@@ -314,30 +357,56 @@ fn muse_glimmer_4_layers() {
 
 /// save / restore (and rewind where it works) give the logits of an uninterrupted run.
 fn snapshot_roundtrip(dir: &Path) {
-    if !have_vulkan() {
-        return;
+    if have_vulkan() {
+        for kvz in [false, true] {
+            snapshot_on(backend(), dir, kvz);
+        }
     }
-    let mut r = runtime::load(&args(dir, Engine::Fast, false)).unwrap().runner;
+}
+
+fn snapshot_on(be: Backend, dir: &Path, kvz: bool) {
+    snapshot_with(&EngineArgs { backend: Some(be), kvz, ..args(dir, Engine::Fast, false) });
+}
+
+fn snapshot_with(a: &EngineArgs) {
+    let kvz = a.kvz;
+    let mut r = runtime::load(a).unwrap().runner;
     assert!(r.can_snapshot());
-    let (toks, want) = greedy(&mut r, 12);
+    let (toks, mut want) = greedy(&mut r, 12);
     let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+    // The uninterrupted run gets its tokens in the same chunks: a batched prefill's last bits
+    // are not those of single steps.
+    r.reset().unwrap();
+    r.feed(&prompt).unwrap();
+    r.feed(&toks[..4]).unwrap();
+    for i in 4..11 {
+        r.feed(&[toks[i]]).unwrap();
+        want[i + 1] = r.logits().unwrap();
+    }
     // Snapshot after the prompt and the first 4 tokens; then something else; then back.
     r.reset().unwrap();
     r.feed(&prompt).unwrap();
     r.feed(&toks[..4]).unwrap();
-    let snap = r.save().unwrap();
-    r.reset().unwrap();
-    r.feed(b"Something else entirely".map(|b| b as u32).as_slice()).unwrap();
-    r.restore(&snap).unwrap();
-    let mut got = Vec::new();
-    for &t in &toks[4..11] {
-        r.feed(&[t]).unwrap();
-        got.push(r.logits().unwrap());
+    let mut snap = r.save().unwrap();
+    for z in [false, true] {
+        if z {
+            snap.compress();
+        }
+        r.reset().unwrap();
+        r.feed(b"Something else entirely".map(|b| b as u32).as_slice()).unwrap();
+        r.restore(&snap).unwrap();
+        let mut got = Vec::new();
+        for &t in &toks[4..11] {
+            r.feed(&[t]).unwrap();
+            got.push(r.logits().unwrap());
+        }
+        assert!(got == want[5..12], "logits after restore differ, compressed {z}, KVZ {kvz}");
     }
-    assert!(got == want[5..12], "logits after restore differ");
     if r.can_rewind() {
         r.rewind(prompt.len() + 4).unwrap();
-        r.feed(&toks[4..6]).unwrap();
+        // One by one, as `want` was made.
+        r.feed(&toks[4..5]).unwrap();
+        r.feed(&toks[5..6]).unwrap();
         assert!(r.logits().unwrap() == want[6], "logits after rewind differ");
     }
 }
@@ -348,6 +417,11 @@ fn snapshots_qwen3() {
 }
 
 #[test]
+fn snapshots_qwen35() {
+    snapshot_roundtrip(qwen35_like().path());
+}
+
+#[test]
 fn snapshots_lfm3() {
     snapshot_roundtrip(lfm3_like().path());
 }
@@ -355,6 +429,75 @@ fn snapshots_lfm3() {
 #[test]
 fn snapshots_nanbeige() {
     snapshot_roundtrip(nanbeige().path());
+}
+
+#[test]
+fn snapshots_sensenova_loop() {
+    let d = sensenova_loop_like();
+    snapshot_roundtrip(d.path());
+    #[cfg(feature = "cuda")]
+    for kvz in [false, true] {
+        snapshot_on(Backend::Cuda, d.path(), kvz);
+    }
+}
+
+/// Qwen4: indexer keys and the n-gram context too; KV caches in host memory.
+#[test]
+fn snapshots_qwen4() {
+    let d = qwen4_like(true);
+    snapshot_roundtrip(d.path());
+    let check = |be: Backend, kvz: bool| snapshot_with(&EngineArgs { backend: Some(be), kvz, kv_host: true, ..args(d.path(), Engine::Fast, false) });
+    for kvz in [false, true] {
+        if have_vulkan() {
+            check(backend(), kvz);
+        }
+        #[cfg(feature = "cuda")]
+        if cudarc::driver::CudaContext::new(0).is_ok() {
+            snapshot_on(Backend::Cuda, d.path(), kvz);
+            check(Backend::Cuda, kvz);
+        }
+    }
+}
+
+/// KVZ rows in the overflow pool are saved too, and rewinds do not fill it with stale rows.
+#[test]
+fn snapshots_kvz_pool() {
+    let d = qwen3_zero_kv();
+    snapshot_roundtrip(d.path());
+    if have_vulkan() {
+        kvz_rewinds(backend(), d.path());
+    }
+    #[cfg(feature = "cuda")]
+    if cudarc::driver::CudaContext::new(0).is_ok() {
+        snapshot_on(Backend::Cuda, d.path(), true);
+        kvz_rewinds(Backend::Cuda, d.path());
+    }
+}
+
+fn kvz_rewinds(be: Backend, dir: &Path) {
+    let mut r = runtime::load(&EngineArgs { backend: Some(be), kvz: true, ..args(dir, Engine::Fast, false) }).unwrap().runner;
+    let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
+    r.feed(&prompt).unwrap();
+    let (mut want, mut most) = (None, 0);
+    for _ in 0..12 {
+        for t in 0..40 {
+            r.feed(&[65 + t]).unwrap();
+        }
+        let l = r.logits().unwrap();
+        assert!(*want.get_or_insert(l.clone()) == l, "logits after a rewind differ");
+        r.rewind(prompt.len()).unwrap();
+        let pool = match &r {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => m.kvz_overflow_bytes(),
+            Runner::Vk(m) => m.kvz_overflow_bytes(),
+            _ => unreachable!(),
+        };
+        most = most.max(pool.unwrap().unwrap());
+    }
+    // 12 x 40 tokens of raw K rows (at least 2 layers x 2 KV heads x 128 bytes each) without
+    // the compaction; its threshold is 16 steps of the worst case (2 layers x 4 heads x K, V).
+    eprintln!("KVZ pool after rewinds: at most {most} bytes");
+    assert!(most > 0 && most < 12 * 40 * 2 * 2 * 128, "stale rows pile up: {most}");
 }
 
 fn prefill_batched() -> bool {
@@ -373,7 +516,6 @@ fn kvz_same(dir: &Path, expect_pool: bool) {
     let mut pr = runtime::load(&args_kvz(dir, false)).unwrap().runner;
     let (pt, pl) = greedy(&mut pr, 64);
     let mut zr = runtime::load(&args_kvz(dir, true)).unwrap().runner;
-    assert!(!zr.can_snapshot());
     // Twice: the pool starts over after reset.
     for _ in 0..2 {
         let (zt, zl) = greedy(&mut zr, 64);
@@ -401,6 +543,11 @@ fn kvz_qwen3_escapes_and_pool() {
 fn kvz_lfm3_nanbeige() {
     kvz_same(lfm3_like().path(), false);
     kvz_same(nanbeige().path(), false);
+}
+
+#[test]
+fn kvz_sensenova_loop() {
+    kvz_same(sensenova_loop_like().path(), false);
 }
 
 /// Phi-3 RoPE and head_dim 96 with KVZ caches.
@@ -517,11 +664,14 @@ fn prefill_dynamic_cache_and_fallback() {
 
 /// Speculative verify: the tokens of plain decoding, with wrong, partly right and right drafts.
 fn verify_same(dir: &Path) {
-    if !have_vulkan() {
-        return;
+    if have_vulkan() {
+        verify_on(backend(), dir);
     }
+}
+
+fn verify_on(be: Backend, dir: &Path) {
     for hz in [false, true] {
-        let mut r = runtime::load(&args(dir, Engine::Fast, hz)).unwrap().runner;
+        let mut r = runtime::load(&EngineArgs { backend: Some(be), ..args(dir, Engine::Fast, hz) }).unwrap().runner;
         let (want, _) = greedy(&mut r, 40);
         let prompt: Vec<u32> = PROMPT.iter().map(|&b| b as u32).collect();
         r.reset().unwrap();
@@ -554,6 +704,29 @@ fn verify_qwen3() {
 #[test]
 fn verify_nanbeige() {
     verify_same(nanbeige().path());
+}
+
+/// DeltaNet layers: verified on CUDA only.
+#[cfg(feature = "cuda")]
+#[test]
+fn verify_sensenova_loop_cuda() {
+    // 512 embedding rows are too few for the split-K of --hz.
+    // SAFETY: only the CUDA engine reads it; no other thread writes the environment.
+    unsafe { std::env::set_var("AMAF_HZ_SPLIT", "0") };
+    let d = sensenova_loop_like();
+    verify_on(Backend::Cuda, d.path());
+    // Drafts of the MTP head: the same tokens.
+    let a = EngineArgs { backend: Some(Backend::Cuda), ..args(d.path(), Engine::Fast, false) };
+    let (want, _) = greedy(&mut runtime::load(&a).unwrap().runner, 40);
+    let mut r = runtime::load(&EngineArgs { mtp: true, ..a }).unwrap().runner;
+    let t = r.spec_tokens();
+    let mut got = vec![r.feed(&PROMPT.iter().map(|&b| b as u32).collect::<Vec<_>>()).unwrap()];
+    while got.len() < 36 {
+        let drafts = r.mtp_drafts(t - 1).unwrap();
+        assert_eq!(drafts.len(), t - 1);
+        got.extend(r.verify(*got.last().unwrap(), &drafts).unwrap());
+    }
+    assert_eq!(got[..36], want[..36]);
 }
 
 #[test]

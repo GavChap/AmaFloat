@@ -20,7 +20,7 @@ use crate::snapshot::Snapshot;
 use crate::vkfast::VkModel;
 #[cfg(feature = "gpu")]
 use crate::vkq4::VkQ4;
-use crate::{Arch, llama, loader, qwen4, qwen35};
+use crate::{Arch, dory, llama, loader, qwen4, qwen35};
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 pub enum Engine {
@@ -57,6 +57,29 @@ impl Backend {
     }
 }
 
+/// Set by programs with their own interface: no status messages on the terminal.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn quiet() -> bool {
+    QUIET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `println!`, or nothing after [`set_quiet`].
+macro_rules! status {
+    ($($t:tt)*) => { if !$crate::runtime::quiet() { println!($($t)*) } };
+}
+/// `eprintln!`, or nothing after [`set_quiet`].
+#[allow(unused_macros)]
+macro_rules! note {
+    ($($t:tt)*) => { if !$crate::runtime::quiet() { eprintln!($($t)*) } };
+}
+#[allow(unused_imports)]
+pub(crate) use {note, status};
+
 /// Engine options common to the binaries.
 #[derive(clap::Args, Clone)]
 pub struct EngineArgs {
@@ -82,6 +105,8 @@ pub struct EngineArgs {
     /// Number of consecutive layers per CUDA device (default: even).
     #[arg(long, value_delimiter = ',', requires = "gpus")]
     pub gpu_layers: Vec<usize>,
+    #[command(flatten)]
+    pub offload: crate::offload::OffloadArgs,
     /// Fast engine: use the per-op CUDA graph instead of the persistent megakernel.
     #[arg(long)]
     pub no_mega: bool,
@@ -149,6 +174,8 @@ pub enum Runner {
     Q4(Box<Q4Fast>),
     #[cfg(feature = "cuda")]
     Q4Pipeline(crate::fast_q4::Q4Pipeline),
+    #[cfg(feature = "cuda")]
+    Dory(Box<crate::fast::dory::DoryFast>),
     Candle {
         model: CandleModel,
         dev: Device,
@@ -166,6 +193,7 @@ pub enum CandleModel {
     Llama(llama::Model, llama::Cache),
     /// CPU reference (not candle): one token at a time.
     Qwen4(Box<qwen4::Model>, qwen4::Cache),
+    Dory(Box<dory::Model>, dory::Cache),
 }
 
 /// A loaded model with its tokenizer.
@@ -261,12 +289,26 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         anyhow::ensure!(!(a.mtp || a.dflash.is_some()) || !a.kvz, "draft models do not support --kvz");
         validate_gpus(&a.gpus)?;
     }
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables, unused_mut))]
+    let mut offload = a.offload.parse()?;
+    if let Some(o) = &offload {
+        anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega, "--offload needs the fast CUDA megakernel");
+        anyhow::ensure!(a.gpus.is_empty() && a.variants.is_empty(), "--offload: not with --gpus or --variant");
+        anyhow::ensure!(
+            o.mode == crate::offload::OffloadMode::Pcie || (!a.mtp && a.dflash.is_none() && o.lanes <= 1),
+            "--offload-mode cpu / cpu-hz: not with --mtp, --dflash or --parallel (use pcie)"
+        );
+    }
     let variants = parse_variants(&a.variants)?;
     if !variants.is_empty() {
         anyhow::ensure!(fast && backend == Backend::Cuda && !a.no_mega, "--variant needs the fast CUDA megakernel");
         anyhow::ensure!(!a.kvz && !a.mtp && a.dflash.is_none() && a.gpus.is_empty(), "--variant: not with --kvz, --mtp, --dflash or --gpus");
     }
     let mut arch = Arch::from_dir(&a.model)?;
+    anyhow::ensure!(
+        offload.is_none() || !matches!(arch, Arch::Qwen4(_)),
+        "--offload: dense models only; Qwen4 offloads its experts (--expert-vram, --expert-cache)"
+    );
     if let Arch::Llama(c) = &mut arch {
         // Phi-3 longrope: short or long factors for this KV cache length.
         c.set_ctx(a.ctx.unwrap_or(crate::DEFAULT_CONTEXT));
@@ -284,6 +326,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Arch::Qwen35 { .. } => "qwen3_5".to_string(),
         Arch::Llama(c) => c.model_type.clone(),
         Arch::Qwen4(_) => "qwen4_moe".to_string(),
+        Arch::Dory(_) => "dory2".to_string(),
     };
     let runner = match a.engine {
         #[cfg(feature = "gpu")]
@@ -315,12 +358,12 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 m.enable_capture(&d.cfg.target_layer_ids)?;
                 let (layers, block) = (d.cfg.layers, d.cfg.block);
                 m.attach_dflash(d.cfg, &d.weights, &d.embed, &d.head)?;
-                println!("dflash: {} ({layers} layers, block {block})", d.dir.display());
+                status!("dflash: {} ({layers} layers, block {block})", d.dir.display());
             }
             let (d, h) = m.mem_bytes();
             let (nops, nsteps) = m.graph_info();
             let mib = |b: usize| b as f64 / (1 << 20) as f64;
-            println!(
+            status!(
                 "{} qwen4: {}, {:.0} MiB device + {:.0} MiB host-visible memory; experts {:.0} MiB device{} + {:.0} MiB host; {nops} ops ({nsteps} dispatches per token), context {}{}{}",
                 api.name(),
                 m.device_name(),
@@ -353,10 +396,10 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 m.enable_capture(&d.cfg.target_layer_ids)?;
                 let (layers, block) = (d.cfg.layers, d.cfg.block);
                 m.attach_dflash(d.cfg, &d.weights, &d.embed, &d.head)?;
-                println!("dflash: {} ({layers} layers, block {block})", d.dir.display());
+                status!("dflash: {} ({layers} layers, block {block})", d.dir.display());
             }
             let (nops, nsteps) = m.graph_info();
-            println!(
+            status!(
                 "{}: {}, GEMV weights {:.1} MiB{}, {nops} ops ({nsteps} dispatches per token), context {}, KV cache {:.1} MiB{}",
                 api.name(),
                 m.device_name(),
@@ -409,7 +452,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 }
                 let (d, h) = m.mem_bytes();
                 let mib = |b: usize| b as f64 / (1 << 20) as f64;
-                println!(
+                status!(
                     "qwen4 megakernel: {:.0} MiB VRAM, {:.0} MiB host RAM; experts {:.0} MiB VRAM + {:.0} MiB RAM; context {}",
                     mib(d),
                     mib(h),
@@ -419,6 +462,25 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                 );
                 Runner::Q4(Box::new(m))
             }
+        }
+        #[cfg(feature = "cuda")]
+        Engine::Fast if matches!(arch, Arch::Dory(_)) => {
+            let Arch::Dory(cfg) = &arch else { unreachable!() };
+            anyhow::ensure!(
+                !a.no_mega && !a.kvz && !a.mtp && a.dflash.is_none() && a.gpus.is_empty() && variants.is_empty() && offload.is_none(),
+                "dory2: not with --no-mega, --kvz, --mtp, --dflash, --gpus, --offload or --variant yet"
+            );
+            let m = crate::fast::dory::DoryFast::new(cfg, a.hz, a.ctx.unwrap_or(crate::DEFAULT_CONTEXT), &loader::load_raw(&weights, prefix)?)?;
+            let (grid, nops) = m.mega_info();
+            let mib = |b: usize| b as f64 / (1 << 20) as f64;
+            status!("GEMV weights in VRAM: {:.1} MiB", mib(m.weight_bytes()));
+            status!(
+                "dory2 megakernel: {grid} blocks, {nops} ops, {} loops, context {}, caches {:.1} MiB",
+                cfg.n_recurrent_loops,
+                m.context(),
+                mib(m.cache_bytes())
+            );
+            Runner::Dory(Box::new(m))
         }
         #[cfg(feature = "cuda")]
         Engine::Fast => {
@@ -444,18 +506,28 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
             let mut runner = if !a.gpus.is_empty() {
                 Runner::Pipeline(crate::fast::Pipeline::new(&arch, a.hz, a.kvz, a.ctx, &w, &a.gpus, &a.gpu_layers, capture)?)
             } else {
-                let mut m = FastModel::new(&arch, a.hz, a.kvz, a.ctx, &w)?;
+                if let Some(o) = &mut offload {
+                    o.extra = dflash.as_ref().map_or(0, Draft::bytes);
+                }
+                let mut m = FastModel::new_offload(&arch, a.hz, a.kvz, a.ctx, &w, offload)?;
                 if !capture.is_empty() {
                     m.enable_capture(capture)?;
                 }
-                println!("GEMV weights in VRAM: {:.1} MiB", m.weight_bytes() as f64 / (1 << 20) as f64);
+                let host = m.offloaded();
+                let mib = |b: usize| b as f64 / (1 << 20) as f64;
+                status!("GEMV weights in VRAM: {:.1} MiB", mib(m.weight_bytes() - host.map_or(0, |h| h.1)));
+                if let (Some(o), Some((first, bytes))) = (offload, host) {
+                    status!("offload ({:?}): layers {first}.. in host RAM, {:.1} MiB", o.mode, mib(bytes));
+                } else if offload.is_some() {
+                    status!("offload: every layer fits in VRAM");
+                }
                 anyhow::ensure!(!a.kvz || (!a.no_mega && !m.is_u8()), "--kvz needs the megakernel (BF16 or --hz weights)");
                 if !a.no_mega && !m.is_u8() {
                     // AMAF_MEGA_PTX: load an alternative megakernel build (A/B benchmarks).
                     let alt = std::env::var("AMAF_MEGA_PTX").ok().map(std::fs::read_to_string).transpose()?;
                     m.enable_mega(alt.as_deref())?;
                     let (g, n) = m.mega_info().unwrap();
-                    println!(
+                    status!(
                         "megakernel: {g} blocks, {n} ops, context {}, KV cache {:.1} MiB{}",
                         m.context(),
                         m.kv_bytes() as f64 / (1 << 20) as f64,
@@ -476,7 +548,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     let before = m.weight_bytes();
                     m.add_variant(&w, &changed).with_context(|| format!("--variant {name}"))?;
                     let mib = (m.weight_bytes() - before) as f64 / (1 << 20) as f64;
-                    println!("variant {name}: {} tensors differ, +{mib:.1} MiB VRAM", changed.len());
+                    status!("variant {name}: {} tensors differ, +{mib:.1} MiB VRAM", changed.len());
                 }
                 Runner::Fast(Box::new(m))
             };
@@ -497,7 +569,7 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
         Engine::Fast => unreachable!("checked above"),
         Engine::Mock => {
             let eos = eos_ids(&tok, &a.model).first().copied().context("mock: no end-of-sequence token in the tokenizer")?;
-            println!("mock engine: no weights, replies with <<reply>>...<</reply>> from the prompt");
+            status!("mock engine: no weights, replies with <<reply>>...<</reply>> from the prompt");
             Runner::Mock(Box::new(MockModel::new(tok.clone(), eos, a.ctx.unwrap_or(4096))))
         }
         Engine::Candle => {
@@ -517,6 +589,11 @@ pub fn load(a: &EngineArgs) -> Result<Loaded> {
                     let m = llama::Model::new(cfg.clone(), loader::load(&weights, prefix, &dev)?, &dev)?;
                     let c = m.new_cache();
                     CandleModel::Llama(m, c)
+                }
+                Arch::Dory(cfg) => {
+                    let m = dory::load(cfg.clone(), &weights, &dev)?;
+                    let c = m.new_cache();
+                    CandleModel::Dory(Box::new(m), c)
                 }
             };
             Runner::Candle { model, dev, last: None }
@@ -548,12 +625,15 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.reset(),
             #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.reset(),
+            #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.reset(),
             Runner::Candle { model, .. } => {
                 match model {
                     CandleModel::Qwen35(m, c) => *c = m.new_cache(),
                     CandleModel::Llama(m, c) => *c = m.new_cache(),
                     CandleModel::Qwen4(m, c) => *c = m.new_cache(),
+                    CandleModel::Dory(m, c) => *c = m.new_cache(),
                 }
                 Ok(())
             }
@@ -578,6 +658,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.feed(ids),
             #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.feed(ids),
+            #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.feed(ids),
             Runner::Mock(m) => m.feed(ids),
             #[cfg(feature = "gpu")]
@@ -589,6 +671,7 @@ impl Runner {
                 let l = match model {
                     CandleModel::Qwen35(m, c) => m.forward(&x, c, false)?,
                     CandleModel::Llama(m, c) => m.forward(&x, c)?,
+                    CandleModel::Dory(m, c) => m.forward(&x.squeeze(0)?, c, false)?,
                     CandleModel::Qwen4(m, c) => {
                         let mut l = Vec::new();
                         for &t in ids {
@@ -612,6 +695,8 @@ impl Runner {
             Runner::Fast(m) => m.step(None),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.step(None),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.step(None),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.step(),
             #[cfg(feature = "gpu")]
@@ -792,6 +877,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.logits(),
             #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.logits(),
+            #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.logits(),
             Runner::Candle { last, .. } => Ok(last.as_ref().context("no step yet")?.flatten_all()?.to_vec1::<f32>()?),
             Runner::Mock(m) => Ok(m.logits()),
@@ -811,6 +898,8 @@ impl Runner {
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.synchronize(),
             #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.synchronize(),
+            #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.synchronize(),
             Runner::Candle { dev, .. } => Ok(dev.synchronize()?),
             Runner::Mock(_) => Ok(()),
@@ -829,9 +918,13 @@ impl Runner {
         if let Runner::Pipeline(m) = self {
             return m.can_snapshot();
         }
+        #[cfg(feature = "cuda")]
+        if let Runner::Q4(_) | Runner::Q4Pipeline(_) | Runner::Dory(_) = self {
+            return true;
+        }
         #[cfg(feature = "gpu")]
-        if let Runner::Vk(m) = self {
-            return m.can_snapshot();
+        if let Runner::Vk(_) | Runner::VkQ4(_) = self {
+            return true;
         }
         matches!(self, Runner::Mock(_))
     }
@@ -872,9 +965,17 @@ impl Runner {
             Runner::Fast(m) => m.save(),
             #[cfg(feature = "cuda")]
             Runner::Pipeline(m) => m.save(),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.save(),
+            #[cfg(feature = "cuda")]
+            Runner::Q4Pipeline(m) => m.save(),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.save(),
             Runner::Mock(m) => Ok(Snapshot::of_tokens(m.tokens().to_vec())),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.save(),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.save(),
             _ => anyhow::bail!("snapshots not supported"),
         }
     }
@@ -885,10 +986,31 @@ impl Runner {
             Runner::Fast(m) => m.restore(s),
             #[cfg(feature = "cuda")]
             Runner::Pipeline(m) => m.restore(s),
+            #[cfg(feature = "cuda")]
+            Runner::Q4(m) => m.restore(s),
+            #[cfg(feature = "cuda")]
+            Runner::Q4Pipeline(m) => m.restore(s),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.restore(s),
             Runner::Mock(m) => m.restore(s.tokens()),
             #[cfg(feature = "gpu")]
             Runner::Vk(m) => m.restore(s),
+            #[cfg(feature = "gpu")]
+            Runner::VkQ4(m) => m.restore(s),
             _ => anyhow::bail!("snapshots not supported"),
+        }
+    }
+
+    /// GPU memory of the weights, where the engine reports it.
+    pub fn weight_bytes(&self) -> Option<usize> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Runner::Fast(m) => Some(m.weight_bytes()),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => Some(m.weight_bytes()),
+            #[cfg(feature = "gpu")]
+            Runner::Vk(m) => Some(m.weight_bytes()),
+            _ => None,
         }
     }
 
@@ -901,6 +1023,8 @@ impl Runner {
             Runner::Pipeline(m) => m.context(),
             #[cfg(feature = "cuda")]
             Runner::Q4(m) => m.context(),
+            #[cfg(feature = "cuda")]
+            Runner::Dory(m) => m.context(),
             #[cfg(feature = "cuda")]
             Runner::Q4Pipeline(m) => m.context(),
             Runner::Candle { .. } => usize::MAX,
@@ -1008,6 +1132,7 @@ mod tests {
             kv_host: false,
             mtp: false,
             dflash: None,
+            offload: Default::default(),
         }
     }
 

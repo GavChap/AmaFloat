@@ -7,6 +7,7 @@
 //! conversations: a request that continues one of them only prefills the new part.
 
 mod anthropic;
+mod cache;
 mod ollama;
 mod openai;
 mod worker;
@@ -89,12 +90,16 @@ struct Args {
     #[arg(long, value_enum, default_value_t = ReasoningFormat::Deepseek)]
     reasoning_format: ReasoningFormat,
     /// Earlier conversations kept in host RAM, to switch between chats without a new
-    /// prefill (0: off). Not with Qwen4 or --kvz.
+    /// prefill (0: off). Not with Qwen4 or Dory 2.0.
     #[arg(long, default_value_t = 8)]
     cache_slots: usize,
     /// Host RAM for those conversations, in MiB.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
+    /// Lossless compression of those conversations: KV rows and recurrent states (DeltaNet,
+    /// convolution) take about 2/3 of the RAM, and coming back to one is bit-identical.
+    #[arg(long)]
+    cachez: bool,
     /// Speculative decoding of greedy requests: drafts looked up in the context (or from the
     /// MTP head with --mtp, the draft model with --dflash), checked several tokens per step
     /// (CUDA megakernel; output identical).
@@ -194,12 +199,13 @@ fn main() -> Result<()> {
     type Ready = (Tokenizer, String, usize, Option<Arc<Grammars>>, u64, Vec<String>);
     let (job_tx, job_rx) = std_mpsc::channel::<Job>();
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<Ready>>();
-    let engine = a.engine;
+    let mut engine = a.engine;
+    engine.offload.lanes = a.parallel as usize;
     let model_dir = engine.model.clone();
     let worker_dir = model_dir.clone();
     let wm = metrics.clone();
     let (slots, slot_ram, spec) = (a.cache_slots, a.cache_ram << 20, a.spec || engine.mtp || engine.dflash.is_some());
-    let parallel = a.parallel as usize;
+    let (parallel, cachez) = (a.parallel as usize, a.cachez);
     ensure!(engine.variants.is_empty() || (parallel == 1 && !spec), "--variant: not with --parallel or --spec");
     let worker = std::thread::spawn(move || {
         let t0 = Instant::now();
@@ -238,11 +244,21 @@ fn main() -> Result<()> {
         };
         println!("load: {:.2}s", t0.elapsed().as_secs_f64());
         if r.can_snapshot() && slots > 0 {
-            println!("conversation cache: {slots} slots, {} MiB{}", slot_ram >> 20, if r.can_rewind() { ", rewind" } else { "" });
+            println!(
+                "conversation cache: {slots} slots, {} MiB{}{}",
+                slot_ram >> 20,
+                if r.can_rewind() { ", rewind" } else { "" },
+                if cachez { ", compressed" } else { "" }
+            );
+        } else if cachez {
+            println!("--cachez: no conversation cache here (--cache-slots 0, or an engine that cannot save its state)");
         }
         let _ = ready_tx.send(Ok((tok.clone(), model_type, r.context(), grammars.clone(), size, variants)));
         let mut w = worker::Worker::new(r, tok, eos, grammars, slots, slot_ram, wm);
         w.spec = spec;
+        if cachez && let Err(e) = w.cache.compress() {
+            eprintln!("--cachez off: {e}");
+        }
         w.set_lanes(parallel);
         w.run(job_rx);
     });
@@ -808,7 +824,7 @@ async fn detokenize(State(s): State<Arc<AppState>>, h: HeaderMap, Json(b): Json<
 async fn metrics_text(State(s): State<Arc<AppState>>) -> impl IntoResponse {
     let m = &s.metrics;
     let g = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-    let rows: [(&str, &str, &str, String); 10] = [
+    let rows: [(&str, &str, &str, String); 11] = [
         ("requests_total", "counter", "Requests served", g(&m.requests).to_string()),
         ("prompt_tokens_total", "counter", "Prompt tokens", g(&m.prompt_tokens).to_string()),
         ("prompt_cached_tokens_total", "counter", "Prompt tokens reused from earlier requests", g(&m.cached_tokens).to_string()),
@@ -819,6 +835,7 @@ async fn metrics_text(State(s): State<Arc<AppState>>) -> impl IntoResponse {
         ("requests_queued", "gauge", "Requests waiting", m.queued.load(Ordering::Relaxed).max(0).to_string()),
         ("cache_slots", "gauge", "Saved conversations", g(&m.slots).to_string()),
         ("cache_bytes", "gauge", "Host RAM of the saved conversations", g(&m.slot_bytes).to_string()),
+        ("cache_raw_bytes", "gauge", "The same without --cachez", g(&m.slot_raw_bytes).to_string()),
     ];
     let mut out = String::new();
     for (name, ty, help, v) in rows {

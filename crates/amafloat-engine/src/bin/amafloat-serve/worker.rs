@@ -11,13 +11,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use amafloat_engine::grammar::{Constraint, Grammars};
 use amafloat_engine::runtime::Runner;
 use amafloat_engine::sampling::{Sampler, SamplingParams};
-use amafloat_engine::snapshot::Snapshot;
 use amafloat_engine::spec::SpecDecoder;
 use amafloat_engine::tools::ToolFormat;
 use anyhow::Result;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
+
+use crate::cache::Cache;
 
 /// A generation request.
 pub struct Job {
@@ -109,15 +110,7 @@ pub struct Metrics {
     pub queued: AtomicI64,
     pub slots: AtomicU64,
     pub slot_bytes: AtomicU64,
-}
-
-/// A saved conversation state.
-struct Slot {
-    tokens: Vec<u32>,
-    /// The weights that computed it.
-    variant: Option<usize>,
-    snap: Snapshot,
-    used: Instant,
+    pub slot_raw_bytes: AtomicU64,
 }
 
 /// A request being served, on a lane of its own.
@@ -177,8 +170,8 @@ pub struct Worker {
     pub grammars: Option<Arc<Grammars>>,
     /// <think> and </think> token ids.
     pub think: Option<(u32, u32)>,
-    pub max_slots: usize,
-    pub slot_ram: usize,
+    /// Earlier conversations.
+    pub cache: Cache,
     pub metrics: Arc<Metrics>,
     /// Speculative decoding of greedy requests (prompt-lookup drafts, `--spec`).
     pub spec: bool,
@@ -189,7 +182,6 @@ pub struct Worker {
     parked: Vec<Vec<u32>>,
     given: Vec<Instant>,
     live: usize,
-    slots: Vec<Slot>,
     /// The weights the model runs now.
     variant: Option<usize>,
 }
@@ -209,15 +201,13 @@ impl Worker {
             eos,
             grammars,
             think,
-            max_slots,
-            slot_ram,
+            cache: Cache::new(max_slots, slot_ram, metrics.clone()),
             metrics,
             spec: false,
             fed: Vec::new(),
             parked: vec![Vec::new()],
             given: vec![Instant::now()],
             live: 0,
-            slots: Vec::new(),
             variant: None,
         }
     }
@@ -385,42 +375,34 @@ impl Worker {
     /// Save the live state as a slot (if it is worth it and fits). `advance`: a
     /// checkpoint of the conversation; it replaces the saved states it extends.
     fn stash(&mut self, advance: bool) -> Result<()> {
-        if self.max_slots == 0 || self.fed.len() < MIN_SAVE || !self.r.can_snapshot() {
+        if !self.cache.enabled() || self.fed.len() < MIN_SAVE || !self.r.can_snapshot() {
             return Ok(());
         }
         if advance {
-            let fed = &self.fed;
-            let v = self.variant;
-            self.slots.retain(|s| s.variant != v || !fed.starts_with(&s.tokens));
-        } else if let Some(s) =
-            self.slots.iter_mut().find(|s| s.variant == self.variant && self.fed.starts_with(&s.tokens) && self.fed.len() - s.tokens.len() < NEAR)
-        {
+            self.cache.drop_prefixes(&self.fed, self.variant);
+        } else if self.cache.has_near(&self.fed, self.variant, NEAR) {
             // A saved state that this one only extends a little (the answer after a
-            // saved conversation) is enough: keep that one fresh instead.
-            s.used = Instant::now();
+            // saved conversation) is enough.
             return Ok(());
         }
         let snap = self.r.save()?;
-        let b = snap.bytes();
-        if b > self.slot_ram {
-            return Ok(());
-        }
-        while self.slots.len() >= self.max_slots || self.slots.iter().map(|s| s.snap.bytes()).sum::<usize>() + b > self.slot_ram {
-            let old = self.slots.iter().enumerate().min_by_key(|(_, s)| s.used).map(|(i, _)| i).unwrap();
-            self.slots.swap_remove(old);
-        }
-        self.slots.push(Slot { tokens: self.fed.clone(), variant: self.variant, snap, used: Instant::now() });
-        self.metrics.slots.store(self.slots.len() as u64, Ordering::Relaxed);
-        self.metrics.slot_bytes.store(self.slots.iter().map(|s| s.snap.bytes() as u64).sum(), Ordering::Relaxed);
+        self.cache.save(self.fed.clone(), self.variant, snap);
         Ok(())
     }
 
     /// Bring the model to the longest reusable prefix of `prompt`; returns its length.
     fn prepare(&mut self, prompt: &[u32]) -> Result<usize> {
+        self.cache.pause(true);
+        let n = self.switch(prompt);
+        self.cache.pause(false);
+        n
+    }
+
+    fn switch(&mut self, prompt: &[u32]) -> Result<usize> {
         let rw = self.r.can_rewind();
         let live = Self::usable(&self.fed, prompt, rw);
         let v = self.variant;
-        let best = self.slots.iter().filter(|s| s.variant == v).map(|s| Self::usable(&s.tokens, prompt, rw)).max();
+        let best = self.cache.best(v, |t| Self::usable(t, prompt, rw));
         if let Some(n) = best
             && n > live + MIN_SAVE / 2
         {
@@ -428,10 +410,16 @@ impl Worker {
                 self.stash(false)?;
             }
             // The stash may have evicted entries: find the slot again.
-            if let Some(s) = self.slots.iter_mut().find(|s| s.variant == v && Self::usable(&s.tokens, prompt, rw) == n) {
-                s.used = Instant::now();
-                self.r.restore(&s.snap)?;
-                self.fed = s.tokens.clone();
+            if let Some(hit) = self.cache.find(v, |t| Self::usable(t, prompt, rw) == n) {
+                if let Err(e) = self.r.restore(&hit.snap) {
+                    // The model's state may be half replaced: drop the entry, run the prompt anew.
+                    eprintln!("saved conversation dropped: {e:#}");
+                    self.cache.remove(hit.id);
+                    self.fed.clear();
+                    self.r.reset()?;
+                    return Ok(0);
+                }
+                self.fed = hit.tokens;
                 if n < self.fed.len() {
                     self.r.rewind(n)?;
                     self.fed.truncate(n);
@@ -1015,7 +1003,7 @@ mod cache_tests {
         assert_eq!(prefill(&mut w, &a2), 300);
         // Regenerate the same prompt: everything but the last token.
         assert_eq!(prefill(&mut w, &a2), 349);
-        assert!(w.slots.is_empty(), "nothing evicted, nothing saved");
+        assert!(w.cache.tokens().is_empty(), "nothing evicted, nothing saved");
     }
 
     #[test]
@@ -1025,11 +1013,11 @@ mod cache_tests {
         let b = prompt(5, 400);
         prefill(&mut w, &a);
         assert_eq!(prefill(&mut w, &b), 0, "other chat: from scratch");
-        assert_eq!(w.slots.len(), 1, "chat A saved");
+        assert_eq!(w.cache.tokens().len(), 1, "chat A saved");
         let mut a2 = a.clone();
         a2.extend(prompt(2, 40));
         assert_eq!(prefill(&mut w, &a2), 300, "back to chat A from the saved state");
-        assert_eq!(w.slots.len(), 2, "chat B saved on the way");
+        assert_eq!(w.cache.tokens().len(), 2, "chat B saved on the way");
         // A shared system prompt: only that part is reused, by rewinding.
         let mut c = a[..200].to_vec();
         c.extend(prompt(9, 30));
@@ -1041,7 +1029,7 @@ mod cache_tests {
         let mut w = worker(8);
         prefill(&mut w, &prompt(0, MIN_SAVE - 1));
         prefill(&mut w, &prompt(3, 100));
-        assert!(w.slots.is_empty());
+        assert!(w.cache.tokens().is_empty());
     }
 
     #[test]
@@ -1051,15 +1039,15 @@ mod cache_tests {
         prefill(&mut w, &a);
         prefill(&mut w, &b);
         prefill(&mut w, &c);
-        assert_eq!(w.slots.len(), 1);
-        assert_eq!(w.slots[0].tokens, b, "A evicted for B");
+        assert_eq!(w.cache.tokens().len(), 1);
+        assert_eq!(w.cache.tokens()[0], b, "A evicted for B");
         let mut a2 = a.clone();
         a2.push(b'!' as u32);
         assert_eq!(prefill(&mut w, &a2), 0);
         let mut b2 = b.clone();
         b2.push(b'!' as u32);
         assert_eq!(prefill(&mut w, &b2), 0, "B was evicted when A's state was saved");
-        assert_eq!(w.slots[0].tokens, a2);
+        assert_eq!(w.cache.tokens()[0], a2);
         assert!(w.metrics.slots.load(Ordering::Relaxed) == 1 && w.metrics.slot_bytes.load(Ordering::Relaxed) > 0);
     }
 
@@ -1222,7 +1210,7 @@ mod cache_tests {
         serve(&mut w, vec![jb]);
         assert_eq!(w.metrics.cached_tokens.load(Ordering::Relaxed), 299);
         assert_eq!(w.pick_lane(&prompt(9, 300), &[]), 0, "a new conversation takes the lane unused for longest");
-        assert!(w.slots.is_empty(), "no lane was evicted");
+        assert!(w.cache.tokens().is_empty(), "no lane was evicted");
     }
 
     #[test]

@@ -21,7 +21,7 @@
 use amafloat_gpu::device::{Buffer, Gpu, Graph, HgemvGpu, Step};
 use anyhow::{Context, Result, bail};
 
-use crate::vkfast::{OP_ATTN, OP_ATTN_G, OP_ATTN_STD, OP_CONV, OP_DELTA, OP_GEMV, OP_NORM, OP_PLE, VkOp};
+use crate::vkfast::{OP_ATTN, OP_ATTN_G, OP_ATTN_STD, OP_CONV, OP_DELTA, OP_GEMV, OP_MHC, OP_NORM, OP_PLE, VkOp};
 
 /// Most tokens of a chunk.
 pub(crate) const PF_TOKENS: usize = 256;
@@ -188,7 +188,7 @@ impl Prefill {
     pub fn new(body: Vec<BodyOp>, acts: Vec<Act>, state_src: u64, ebuf: Option<u64>, wgs: u32) -> Result<Self> {
         for b in &body {
             match b.op.ty {
-                OP_GEMV | OP_ATTN_STD | OP_ATTN | OP_ATTN_G | OP_DELTA | OP_CONV | OP_PLE4 | OP_QSA | OP_QSA_SEL | OP_QSA_ATTN | OP_NORM | OP_PLE
+                OP_GEMV | OP_ATTN_STD | OP_ATTN | OP_ATTN_G | OP_DELTA | OP_CONV | OP_PLE4 | OP_QSA | OP_QSA_SEL | OP_QSA_ATTN | OP_NORM | OP_MHC | OP_PLE
                 | OP_HCNORM | OP_MOE_UP | OP_MOE_DOWN => {}
                 t => bail!("prefill: op type {t}"),
             }
@@ -362,7 +362,9 @@ impl Prefill {
                         _ => plan.push(PStep::Seq(vec![s])),
                     }
                 }
-                OP_NORM | OP_PLE | OP_HCNORM | OP_MOE_UP | OP_MOE_DOWN => plan.push(PStep::Grid { kernel: b.kernel, spec: b.spec, idx: base, gx: b.groups }),
+                OP_NORM | OP_MHC | OP_PLE | OP_HCNORM | OP_MOE_UP | OP_MOE_DOWN => {
+                    plan.push(PStep::Grid { kernel: b.kernel, spec: b.spec, idx: base, gx: b.groups })
+                }
                 t => bail!("prefill: op type {t}"),
             }
         }
@@ -414,7 +416,7 @@ impl Prefill {
                             return Some(left.min(cur_cap));
                         }
                         Err(e2) => {
-                            eprintln!("vulkan batched prefill off ({e2:#}): prompts run token by token");
+                            crate::runtime::note!("vulkan batched prefill off ({e2:#}): prompts run token by token");
                             self.disable();
                             return None;
                         }
@@ -427,7 +429,7 @@ impl Prefill {
         let allowed = self.allowed_dev_bytes(vk);
         let Some(budget_cap) = max_cap_for_budget(allowed, self.fixed_dev, self.per_tok_dev, self.max_cap) else {
             let min_need = self.fixed_dev.saturating_add(PF_MIN.saturating_mul(self.per_tok_dev));
-            eprintln!(
+            crate::runtime::note!(
                 "vulkan batched prefill off (needs {:.1} MiB, budget {:.1} MiB): prompts run token by token",
                 min_need as f64 / (1 << 20) as f64,
                 allowed as f64 / (1 << 20) as f64
@@ -439,7 +441,7 @@ impl Prefill {
             match vk.alloc(self.deq_bytes) {
                 Ok(d) => self.deq = Some(d),
                 Err(e) => {
-                    eprintln!("vulkan batched prefill off ({e:#}): prompts run token by token");
+                    crate::runtime::note!("vulkan batched prefill off ({e:#}): prompts run token by token");
                     self.disable();
                     return None;
                 }
@@ -461,7 +463,7 @@ impl Prefill {
                 }
                 Err(e) => {
                     if target <= PF_MIN {
-                        eprintln!("vulkan batched prefill off ({e:#}): prompts run token by token");
+                        crate::runtime::note!("vulkan batched prefill off ({e:#}): prompts run token by token");
                         self.disable();
                         return None;
                     }
