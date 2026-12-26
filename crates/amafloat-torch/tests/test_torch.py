@@ -67,11 +67,12 @@ def test_compress_bit_exact(tmp_path):
         assert k == k2 and torch.equal(a, b), k
 
 
-def test_shuffled_order():
+@pytest.mark.parametrize("host_streaming", [False, True])
+def test_shuffled_order(host_streaming):
     """Execution order differs from registration order and changes between calls."""
     ref = model(1).cuda()
     m = copy.deepcopy(ref).cpu()
-    amafloat.compress(m, min_numel=1024, unit_elems=1 << 17)
+    amafloat.compress(m, min_numel=1024, unit_elems=1 << 17, host_streaming=host_streaming)
     m.cuda()
     x = torch.randn(1, 320, device="cuda", dtype=torch.bfloat16)
     lin = [l for l in ref if isinstance(l, nn.Linear) and l.in_features == 320 and l.out_features == 320]

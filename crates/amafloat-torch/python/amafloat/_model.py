@@ -276,6 +276,7 @@ class CompressedModel:
         self.pin_memory = pin_memory  # only used by host streaming
         self.host_buf = None
         self.side = torch.cuda.Stream(self.device, priority=int(os.environ.get("AMAF_SIDE_PRIO", "0")))
+        self.transfer = torch.cuda.Stream(self.device) if self.host_streaming else None
         for e in entries:
             e.dense, e.keep, e.pin = None, False, False
             for m in e.mods():
@@ -400,8 +401,13 @@ class CompressedModel:
         self.ready = [torch.cuda.Event() for _ in range(slots)]  # decode done (side stream)
         self.waited = [True] * slots
         self.free = [torch.cuda.Event() for _ in range(slots)]  # last reader done (compute stream)
+        # Staging slots have a shorter lifetime than decoded scratch: the transfer
+        # stream can reuse one as soon as its decoder has finished reading it.
+        self.staged = [None] * slots if self.host_streaming else []
+        self.copied = [torch.cuda.Event() for _ in self.staged]
+        self.staging_free = [torch.cuda.Event() for _ in self.staged]
         cur_stream = torch.cuda.current_stream(self.device)
-        for ev in self.free + self.ready:
+        for ev in self.free + self.ready + self.staging_free:
             ev.record(cur_stream)
         self.active, self.active_slot, self.next_of = None, None, {}
         for e in self.entries:
@@ -694,18 +700,30 @@ class CompressedModel:
 
     # --- schedule -------------------------------------------------------------------------
 
+    def _stage(self, u, slot):
+        """Queue a host transfer independently of the decode and compute streams."""
+        if self.staged[slot] == u:
+            return
+        self.transfer.wait_event(self.staging_free[slot])
+        with torch.cuda.stream(self.transfer):
+            for e, offset in zip(self.units[u], self.staging_offsets[u]):
+                self.staging[slot][offset : offset + e.blob.numel()].copy_(e.blob, non_blocking=True)
+        self.copied[slot].record(self.transfer)
+        self.staged[slot] = u
+
     def _launch(self, u, slot, stream, grid=0):
         p, nd, blocks, grids, byte_p, byte_nd, byte_blocks = self.launch_args[u][slot]
         if self.host_streaming:
-            with torch.cuda.stream(stream):
-                for e, offset in zip(self.units[u], self.staging_offsets[u]):
-                    self.staging[slot][offset : offset + e.blob.numel()].copy_(e.blob, non_blocking=True)
+            self._stage(u, slot)
+            stream.wait_event(self.copied[slot])
         if nd:
             _C.launch(p, nd, blocks, self.block, grid, stream.cuda_stream)
         if byte_nd:
             _C.launch(byte_p, byte_nd, byte_blocks, BYTE_BLOCK, grid, stream.cuda_stream, True)
         for e, out, blob_ptr in grids:
             self._grid_launch(e, out, stream, blob_ptr=blob_ptr)
+        if self.host_streaming:
+            self.staging_free[slot].record(stream)
         fix = self.fixups[u][slot]
         if fix:  # values off the grid / neither BF16 nor FP16 values: written over the decode
             with torch.cuda.stream(stream):
@@ -761,6 +779,12 @@ class CompressedModel:
         self._launch(j, s2, self.side, self.side_grid)
         self.ready[s2].record(self.side)
         self.resident[s2], self.waited[s2] = j, False
+        if self.host_streaming:
+            # While compute uses u and the side stream decodes j, transfer the
+            # following unit into the staging slot that is no longer needed by u.
+            k = self.next_of.get(j)
+            if k is not None and k not in self.resident:
+                self._stage(k, (s2 + 1) % nslots)
 
     def _pre_hook(self, e, module):
         activate, u, key, rows = self._activate, e.unit, id(e), self.rows_seen
